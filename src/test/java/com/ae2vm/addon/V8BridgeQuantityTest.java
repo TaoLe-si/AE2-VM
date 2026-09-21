@@ -11,6 +11,10 @@ import java.lang.reflect.Proxy;
 import java.util.Arrays;
 import java.util.Collections;
 
+import net.minecraft.inventory.InventoryCrafting;
+import net.minecraft.item.ItemStack;
+import net.minecraft.world.World;
+
 import org.junit.jupiter.api.Test;
 
 import appeng.api.networking.crafting.ICraftingPatternDetails;
@@ -344,5 +348,103 @@ public class V8BridgeQuantityTest {
             return Integer.valueOf(0);
         }
         return null;
+    }
+
+    // ------------------------------------------------------------------
+    // 概率样板让路（与整合包里 statpatterns 的冲突）
+    // ------------------------------------------------------------------
+
+    /**
+     * 判据 = 它自带的公开标记方法 {@code isProbabilityPattern()}。认不出来就是事故：
+     * VM 只会按 {@code ceil(请求/单次产出)} 排运行次数，而放大那一层在 AE2 v2 计算器里
+     * 由 statpatterns 自己的 mixin 完成 —— 我们接手会把机器少跑的次数静默丢掉。
+     */
+    @Test
+    public void probabilityPatternIsDetectedByItsMarker() {
+        assertTrue(V8PatternDetails.isProbabilityPattern(new MarkerPattern()),
+                "带 isProbabilityPattern() 的样板没被认出来 → VM 会接手并把放大次数丢掉");
+    }
+
+    /**
+     * 控制组：判据是**方法签名**，不是类名。同形状但没有标记方法的样板、以及本文件里
+     * 一直用的 {@link Proxy} 假样板都不能命中（按类名匹配会在它改包名时静默失效）。
+     */
+    @Test
+    public void plainPatternIsNotMistakenForProbability() {
+        assertFalse(V8PatternDetails.isProbabilityPattern(new PlainPattern()),
+                "没有标记方法的普通样板被误判 → 所有合成都会退回原生，VM 白做");
+        assertFalse(V8PatternDetails.isProbabilityPattern(exactPattern("ae2vm:test_plain",
+                new long[]{1L}, new long[]{1L})), "Proxy 假样板不该命中");
+        assertFalse(V8PatternDetails.isProbabilityPattern(null), "null 不能炸");
+    }
+
+    /** rv3-695 的 {@code ICraftingPatternDetails}：11 个抽象方法（{@code canBeSubstitute} 是 default）。 */
+    private static class SkeletonPattern implements ICraftingPatternDetails {
+        private int priority;
+
+        @Override
+        public ItemStack getPattern() {
+            return null;
+        }
+
+        @Override
+        public boolean isValidItemForSlot(int slotIndex, ItemStack stack, World world) {
+            return false;
+        }
+
+        @Override
+        public boolean isCraftable() {
+            return false;
+        }
+
+        @Override
+        public IAEItemStack[] getInputs() {
+            return new IAEItemStack[0];
+        }
+
+        @Override
+        public IAEItemStack[] getCondensedInputs() {
+            return new IAEItemStack[0];
+        }
+
+        @Override
+        public IAEItemStack[] getCondensedOutputs() {
+            return new IAEItemStack[0];
+        }
+
+        @Override
+        public IAEItemStack[] getOutputs() {
+            return new IAEItemStack[0];
+        }
+
+        @Override
+        public boolean canSubstitute() {
+            return false;
+        }
+
+        @Override
+        public ItemStack getOutput(InventoryCrafting craftingInv, World world) {
+            return null;
+        }
+
+        @Override
+        public int getPriority() {
+            return this.priority;
+        }
+
+        @Override
+        public void setPriority(int priority) {
+            this.priority = priority;
+        }
+    }
+
+    /** 概率样板的形状：与 {@link PlainPattern} 只差这一个公开标记方法。 */
+    private static final class MarkerPattern extends SkeletonPattern {
+        public boolean isProbabilityPattern() {
+            return true;
+        }
+    }
+
+    private static final class PlainPattern extends SkeletonPattern {
     }
 }

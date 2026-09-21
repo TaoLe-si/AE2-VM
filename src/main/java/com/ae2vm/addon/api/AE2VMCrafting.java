@@ -106,6 +106,18 @@ public final class AE2VMCrafting {
         }
         java.util.List<IPatternDetails> out = new java.util.ArrayList<>();
         for (appeng.api.networking.crafting.ICraftingPatternDetails d : raw) {
+            // 概率样板不在我们能正确建模的范围里，整单让回 AE2 原生（理由见被调方注释）。
+            // 这里必须抛而不是"跳过它"：跳过会让 VM 只看到普通样板、把该概率样板能出的货记成缺料，
+            // 表面全绿实则错。抛出后要么被本方法调用栈外那层 catch 掉（mixin 直接不 cancel，
+            // 原方法照常跑），要么走 vmShouldFallback → nativeFallback，两条路都落到 AE2 原生。
+            if (com.ae2vm.addon.v8.V8PatternDetails.isProbabilityPattern(d)) {
+                if (com.ae2vm.addon.config.AE2VMConfig.isDebugLogging()) {
+                    AE2VMAddon.LOGGER.info("[AE2-VM] craftingFor 让路：概率样板 "
+                            + d.getClass().getName() + " 供 " + describeItem(query) + " → AE2 原生计算");
+                }
+                throw new IllegalStateException(
+                        "Probability pattern present for " + describeItem(query) + " - handing job to AE2 native");
+            }
             out.add(new com.ae2vm.addon.v8.V8PatternDetails(d));
         }
         return out;

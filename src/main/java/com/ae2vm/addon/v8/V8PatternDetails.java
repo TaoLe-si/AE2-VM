@@ -61,6 +61,46 @@ public final class V8PatternDetails implements IPatternDetails {
         return p instanceof V8PatternDetails ? ((V8PatternDetails) p).delegate : null;
     }
 
+    /** 探测结果按**类**缓存：一次合成要问上百个样板，反射查方法表不能重复付。 */
+    private static final java.util.Map<Class<?>, Boolean> PROBABILITY_PATTERN =
+            new java.util.concurrent.ConcurrentHashMap<Class<?>, Boolean>();
+
+    /**
+     * {@code p} 是不是**概率样板**（整合包里 statpatterns 那类第三方 {@code ICraftingPatternDetails}）。
+     *
+     * <p>WHY 必须让路而不是"降级支持"：这类样板每次运行的产出是概率性的，跑几次由它自己的
+     * {@code plannedAttempts(requiredSuccesses)} 决定 —— statpatterns 是 mixin 进 AE2 **v2 计算器**
+     * （{@code CraftableItemResolver$CraftFromPatternTask}，GTNH 695 默认走 v2）把那里的
+     * {@code Platform.ceilDiv} 换成放大次数的。我们的 VM 只会按 {@code ceil(请求/单次产出)} 算
+     * {@code times}，接手就等于把放大那一层**静默丢掉**：p=0.8 要 10 个货它只排 13→10 次运行，
+     * 机器少跑、货出不够，还被我们记成"缺料"。所以命中就整单交回 AE2 原生（那条路径上它的 mixin 生效）。
+     *
+     * <p>判据用它自带的公开标记方法 {@code isProbabilityPattern()}，不按类名匹配 ——
+     * 我们不编译它的依赖（不能 {@code instanceof}），而类名字符串会在它改名/改包时静默失效。
+     */
+    public static boolean isProbabilityPattern(ICraftingPatternDetails p) {
+        if (p == null) {
+            return false;
+        }
+        final Class<?> c = p.getClass();
+        final Boolean known = PROBABILITY_PATTERN.get(c);
+        if (known != null) {
+            return known.booleanValue();
+        }
+        boolean probability = false;
+        try {
+            final java.lang.reflect.Method m = c.getMethod("isProbabilityPattern");
+            if (m.getParameterTypes().length == 0 && m.getReturnType() == boolean.class) {
+                m.setAccessible(true);
+                probability = Boolean.TRUE.equals(m.invoke(p));
+            }
+        } catch (Throwable ignored) {
+            // 没有这个标记方法（AE2 自家样板都是）= 不是概率样板
+        }
+        PROBABILITY_PATTERN.put(c, Boolean.valueOf(probability));
+        return probability;
+    }
+
     @Override
     public ItemStack copyDefinition() {
         ItemStack pattern = this.delegate.getPattern();

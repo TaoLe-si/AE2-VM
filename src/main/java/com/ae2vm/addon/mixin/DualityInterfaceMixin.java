@@ -56,6 +56,12 @@ public abstract class DualityInterfaceMixin {
             if (p == null) {
                 continue;
             }
+            // 概率样板不进 VM 字节码（合成时 AE2VMCrafting.craftingFor 会整单让回 AE2 原生）。
+            // 这里只能 continue 不能抛：本方法注入在 updateCraftingList 的 TAIL，
+            // 抛出去会直接炸掉 AE2 的合成接口。
+            if (V8PatternDetails.isProbabilityPattern(p)) {
+                continue;
+            }
             V8PatternDetails wrapped = new V8PatternDetails(p);
             if (PatternCompiler.getCompiled(wrapped) == null) {
                 PatternCompiler.compileIfAbsent(wrapped);
