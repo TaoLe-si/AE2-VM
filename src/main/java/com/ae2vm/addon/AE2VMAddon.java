@@ -35,19 +35,19 @@ import java.util.Set;
  * - Mixin: hooks into CraftingGridCache.beginCraftingJob / CraftingCPUCluster.submitJob
  *           / DualityInterface.updateCraftingList
  *
- * <p>本 fork 的代码基座是 1.15.2 fork（现代架构：v9 API shim + v8 后端桥），但 FML 生命周期
- * 用的是 1.12.2 那一代的 API：{@code IEventBus} / {@code FMLJavaModLoadingContext} /
- * {@code ModList} / {@code ForgeConfigSpec} / {@code forgespi.language.IModInfo} 在 1.12.2
- * 全不存在（都是 1.13+ 的），所以这里走 {@code @Mod(modid=...)} + {@code @Mod.EventHandler} +
- * {@code Loader} + {@code Configuration}。
+ * <p>本 fork 的代码基座是 1.10.2 fork（v9 API shim + rv4 后端桥），FML 生命周期用 1.7.10 那一代
+ * 的 API：{@code IEventBus} / {@code FMLJavaModLoadingContext} / {@code ModList} /
+ * {@code ForgeConfigSpec} / {@code forgespi.language.IModInfo} 全不存在（都是 1.13+ 的），
+ * 所以这里走 {@code @Mod(modid=...)} + {@code @Mod.EventHandler} + {@code Loader} +
+ * {@code Configuration}，包名是 {@code cpw.mods.fml}。
  *
- * <p>mixin 的引导由 LaunchWrapper coremod {@code com.ae2vm.addon.coremod.AE2VMCoreMod} 负责
- * （它的构造函数里已经 MixinBootstrap.init() + Mixins.addConfiguration），因此 1.15.2 那份
- * "在 mod 构造期注册配置" 的写法在这里必须去掉，否则同一份配置注册两次。
+ * <p>mixin 的引导由整合包里的 UniMixins 提供：gtnhgradle 在 manifest 里写了
+ * {@code TweakClass: org.spongepowered.asm.launch.MixinTweaker} +
+ * {@code MixinConfigs: mixins.ae2vm.json}，所以既不需要 1.10.2 那份自带 coremod
+ * （{@code AE2VMCoreMod} 在本 fork 已删），也不能在 mod 构造期再注册一次同一份配置。
  */
 @Mod(modid = AE2VMAddon.MOD_ID, name = AE2VMAddon.MOD_NAME, version = AE2VMAddon.VERSION,
-        // 1.10.2 的 @Mod 有 acceptedMinecraftVersions（javap 实测），没有 1.7 那代的 versionRange。
-        acceptedMinecraftVersions = "[1.10.2]",
+        acceptedMinecraftVersions = "[1.7.10]",
         dependencies = "required-after:appliedenergistics2")
 public class AE2VMAddon {
     public static final String MOD_ID = "ae2vm";

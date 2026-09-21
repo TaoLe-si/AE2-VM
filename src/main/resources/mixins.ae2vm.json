@@ -3,5 +3,16 @@
   "minVersion": "0.8.3-GTNH",
   "package": "com.ae2vm.addon.mixin",
   "refmap": "mixins.ae2vm.refmap.json",
-  "compatibilityLevel": "JAVA_8"
+  "compatibilityLevel": "JAVA_8",
+  "priority": 2000,
+  "mixins": [
+    "CraftingGridCacheMixin",
+    "CraftingCPUClusterMixin",
+    "DualityInterfaceMixin"
+  ],
+  "client": [],
+  "server": [],
+  "injectors": {
+    "defaultRequire": 1
+  }
 }
