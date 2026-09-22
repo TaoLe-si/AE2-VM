@@ -1,4 +1,8 @@
 plugins {
+    // 坐标取自 Gradle Plugin Portal（该插件 group = cn.elytra.gradle，用
+    // com.gradle.plugin-publish + vanniktech publish 发布；jitpack 那条路只有
+    // includeBuild 的示例能用，实测解析不到 marker 件）。
+    id("cn.elytra.gradle.conventions") version "1.2.1"
     id("com.gtnewhorizons.gtnhconvention")
 }
 
@@ -23,5 +27,22 @@ tasks.test {
     failOnNoDiscoveredTests = true
     testLogging {
         events("passed", "failed", "skipped")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 把"本 jar 是给哪一版 GTNH / 哪一版 AE2 构建的"写进产物（ae2vm/support.txt），
+// 运行期由 AE2VMAddon#enforceAe2SupportRange 拿它校验实际加载的 AE2。
+// 值全部来自清单（elytra.manifest.version），所以这里没有第二个真相源。
+// ---------------------------------------------------------------------------
+tasks.named<ProcessResources>("processResources") {
+    val target = elytraModpackVersion
+    filesMatching("ae2vm/support.txt") {
+        expand(
+            mapOf(
+                "gtnhVersion" to target.gtnhVersion.get(),
+                "ae2Version" to target["Applied-Energistics-2-Unofficial"]
+            )
+        )
     }
 }

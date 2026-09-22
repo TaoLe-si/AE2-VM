@@ -28,6 +28,13 @@ public final class AE2VMConfig {
     private static volatile boolean proxyEnabled = true;
     private static volatile boolean debugLogging = false;
 
+    /**
+     * AE2 版本不在实测支持范围内时由 {@code AE2VMAddon#enforceAe2SupportRange()} 置位。
+     * 单独一个字段而不是改写 {@link #proxyEnabled}：{@link #load} 会重新读配置文件，
+     * 谁后跑谁就会把对方的结论覆盖掉。
+     */
+    private static volatile boolean ae2OutOfRange = false;
+
     private AE2VMConfig() {
     }
 
@@ -57,9 +64,17 @@ public final class AE2VMConfig {
         }
     }
 
-    /** 是否启用 AE2-VM 代理。默认 true，保证读不到配置时行为不变。 */
+    /**
+     * 是否启用 AE2-VM 代理。默认 true，保证读不到配置时行为不变。
+     * AE2 版本超出实测范围时（{@link #setAe2OutOfRange}）恒为 false —— 配置里写 true 也没用。
+     */
     public static boolean isProxyEnabled() {
-        return proxyEnabled;
+        return proxyEnabled && !ae2OutOfRange;
+    }
+
+    /** AE2 版本不受支持时关掉整个 VM 代理（合成走 AE2 原生，功能无损、只是不加速）。 */
+    public static void setAe2OutOfRange(boolean outOfRange) {
+        ae2OutOfRange = outOfRange;
     }
 
     /**

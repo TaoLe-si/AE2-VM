@@ -378,6 +378,34 @@ public class V8BridgeQuantityTest {
         assertFalse(V8PatternDetails.isProbabilityPattern(null), "null 不能炸");
     }
 
+    // ------------------------------------------------------------------
+    // 支持范围：由 GTNH 整合包清单在构建期展开进产物（ae2vm/support.txt）
+    // ------------------------------------------------------------------
+
+    /**
+     * 支持范围必须来自清单展开出来的那一份，不能是代码里的常量（否则换整合包时会漏改一处）。
+     * 这条同时钉住两个真实坑：{@code processResources} 没展开（留下 {@code ${ae2Version}} 字面量）、
+     * 或清单里没有 {@code Applied-Energistics-2-Unofficial} 这一项。
+     */
+    @Test
+    public void supportTargetComesFromTheGeneratedManifestFile() {
+        String[] target = AE2VMAddon.readSupportTarget();
+        assertNotNull(target, "产物里没有可读的 ae2vm/support.txt（Gradle 展开没生效？）");
+        assertTrue(AE2VMAddon.ae2BetaNumber(target[1]) > 0,
+                "support.txt 的 ae2 没解析出版本号，八成是占位符没展开: " + target[1]);
+    }
+
+    /** beta 号必须锚在 {@code "beta-"} 上取 —— 取第一段连续数字会拿到 {@code rv3} 的那个 3。 */
+    @Test
+    public void ae2BetaNumberAnchorsOnTheBetaMarker() {
+        assertEquals(695, AE2VMAddon.ae2BetaNumber("rv3-beta-695-GTNH"));
+        assertEquals(1070, AE2VMAddon.ae2BetaNumber("rv3-beta-1070-GTNH"));
+        assertEquals(709, AE2VMAddon.ae2BetaNumber("rv3-beta-709-GTNH-pre"));
+        assertEquals(-1, AE2VMAddon.ae2BetaNumber("rv3"));
+        assertEquals(-1, AE2VMAddon.ae2BetaNumber("${ae2Version}"));
+        assertEquals(-1, AE2VMAddon.ae2BetaNumber(null));
+    }
+
     /** rv3-695 的 {@code ICraftingPatternDetails}：11 个抽象方法（{@code canBeSubstitute} 是 default）。 */
     private static class SkeletonPattern implements ICraftingPatternDetails {
         private int priority;

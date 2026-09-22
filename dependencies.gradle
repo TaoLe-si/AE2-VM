@@ -9,17 +9,18 @@
  */
 
 dependencies {
-    // Applied Energistics 2 rv3 (1.7.10) — GTNH fork，版本必须对上用户实例里那份：
-    //   mods/appliedenergistics2-rv3-beta-695-GTNH.jar
+    // Applied Energistics 2 rv3 (1.7.10) — GTNH 分支。版本**不写死**，由
+    // elytra-conventions 从 GTNH 整合包清单取（elytra.manifest.version，见 gradle.properties）：
+    //   https://raw.githubusercontent.com/GTNewHorizons/DreamAssemblerXXL/refs/heads/master/releases/manifests/<ver>.json
+    //   → github_mods["Applied-Energistics-2-Unofficial"].version
+    // 2.8.4 → rv3-beta-695-GTNH。这样"支持哪一版 AE2"是清单里读出来的事实，不是我们猜的常量。
     // ⚠ 必须用 **dev（已反混淆、MCP 名）**那份：发行件是 SRG 名（实测 1617 个 class 里
     //   623 个含 func_/field_），在反混淆的开发运行环境里会 NoSuchFieldError field_xxx。
-    //   选 695 而不是更新的 1027+：695 还有 CraftingTreeProcess / 5 参 beginCraftingJob，
-    //   新版重构到 crafting/v2，挂载点形状完全不同。
-    devOnlyNonPublishable(files("libs/appliedenergistics2-rv3-beta-695-GTNH-dev.jar"))
+    devOnlyNonPublishable(elytraModpackVersion.gtnhdev("Applied-Energistics-2-Unofficial"))
 
     // 全量基准（src/test）要能看见 AE2 的 dev 件：devOnlyNonPublishable 只喂主源码集，
     // 测试源码集要单独声明（实测 bench 里 appeng.core 的替身编不过就是因为这个）。
-    testImplementation(files("libs/appliedenergistics2-rv3-beta-695-GTNH-dev.jar"))
+    testImplementation(elytraModpackVersion.gtnhdev("Applied-Energistics-2-Unofficial"))
 
     // gtnhgradle 不自带 JUnit。基准套件沿用其余 12 个 fork 的同一批（JUnit 5.10.2，
     // 33 类 / 230 用例），显式写版本号、不用 BOM/platform()（1.15.2 那版踩过坑）。
