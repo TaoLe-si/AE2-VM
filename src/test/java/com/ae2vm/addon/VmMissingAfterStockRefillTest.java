@@ -230,10 +230,10 @@ public class VmMissingAfterStockRefillTest {
             @Override
             public Object invoke(Object proxy, Method m, Object[] args) {
                 String n = m.getName();
-                if ("getCondensedInputs".equals(n)) {
+                if ("getCondensedInputs".equals(n) || "getCondensedAEInputs".equals(n)) {
                     return condensedIn;
                 }
-                if ("getCondensedOutputs".equals(n)) {
+                if ("getCondensedOutputs".equals(n) || "getCondensedAEOutputs".equals(n)) {
                     return condensedOut;
                 }
                 if ("getInputs".equals(n)) {

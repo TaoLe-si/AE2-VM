@@ -32,6 +32,15 @@ import com.ae2vm.shim.crafting.inv.CraftingSimulationState;
  */
 public class RealtimeNetworkCraftingSimulationState extends CraftingSimulationState {
     private final MixedStackList list = new MixedStackList();
+    // Keep original quantities for the confirmation screen without copying the network twice.
+    private final java.util.Map<IAEStack, Long> beforeExtraction = new java.util.HashMap<>();
+
+    public long initialAmount(IAEItemStack key) {
+        Long before = beforeExtraction.get(key);
+        if (before != null) return before;
+        IAEStack current = list.findPrecise(key);
+        return current == null ? 0 : current.getStackSize();
+    }
 
     public RealtimeNetworkCraftingSimulationState(IStorageService storage) {
         this(storage, null);
@@ -78,6 +87,7 @@ public class RealtimeNetworkCraftingSimulationState extends CraftingSimulationSt
             return null;
         }
         if (mode == Actionable.MODULATE) {
+            beforeExtraction.putIfAbsent(precise, precise.getStackSize());
             precise.decStackSize(take);
         }
         IAEStack copy = input.copy();

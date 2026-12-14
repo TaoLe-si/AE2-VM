@@ -251,8 +251,10 @@ public class V8BridgeQuantityTest {
                         return sparse;
                     case "getOutputs":
                         return outs;
+                    case "getCondensedAEInputs":
                     case "getCondensedInputs":
                         return condensed;
+                    case "getCondensedAEOutputs":
                     case "getCondensedOutputs":
                         return outs;
                     case "isCraftable":

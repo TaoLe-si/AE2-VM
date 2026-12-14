@@ -19,35 +19,21 @@ import appeng.api.storage.data.IAEStack;
 import appeng.api.storage.data.IItemList;
 
 /**
- * 1.12.2-nova 单测替身：在没有 MC/AE2 引导的 JVM 里驱动**生产 VM**所需的两样东西。
- *
- * <p>为什么必须是替身（都实测过）：
- * <ul>
- *   <li>{@code new ItemStack(item)} 需要先 {@code net.minecraft.init.Bootstrap.register()}
- *       （否则 {@code Accessed Items before Bootstrap!}）；而 uel 的
- *       {@code AEItemStack.fromItemStack} 在测试类路径上会
- *       {@code NoSuchMethodError: ItemStack.func_190926_b()} —— 它字节码里是 SRG 名，
- *       只有游戏运行期由 FML 改名后才存在。所以真栈用不了。</li>
- *   <li>{@code appeng.util.item.ItemList.addStorage} 里
- *       {@code NoSuchMethodError: Item.func_77645_m()} 同理 —— AE2 自己的列表类也用不了，
- *       故 {@link #newItemList()} 是本类自带的 {@code IItemList} 实现。</li>
- * </ul>
- *
- * <p>语义对齐 uel：栈的 identity = <b>物品 + damage</b>（{@code AEItemStack.isSameType →
- * AESharedItemStack.equals} 的字节码只比 item/itemDamage/NBT，不含数量）；
- * {@code FuzzyMode.IGNORE_ALL} = 同物品任意 damage。
+ * GTNH 的离线物品和网络夹具。物品身份由物品实例和 damage 决定，数量独立记账。
+ * 原生 CPU 测试使用 AE2 自己的合成事务和栈类型注册表。
  */
 public final class TestAeStacks {
+    // Native AE2 stack types initialize test stacks from Blocks.fire and
+    // Items.water_bucket. Populate those vanilla registries before first use.
+    static {
+        net.minecraft.block.Block.registerBlocks();
+        net.minecraft.item.Item.registerItems();
+    }
 
     /** 假栈的 identity 记账（Proxy 带不了字段）。 */
     private static final Map<Object, String> IDS =
             Collections.synchronizedMap(new java.util.IdentityHashMap<Object, String>());
 
-    // 1.10.2/1.12.2 那份在这里调 Bootstrap.register()，因为 1.8+ 给 Item/Block 注册表加了
-    // "Accessed Items before Bootstrap!" 闸门。1.7.10 <b>没有</b>那道闸门（也没有
-    // Bootstrap.register()：实测 mcp_patched 的 net/minecraft/init/Bootstrap 只剩一个未映射的
-    // func_151354_b()），Item 在自己构造时就把 gameID 挂进 Item.itemsList，
-    // 所以纯 JVM 里直接 new Item()/new ItemStack() 是合法的 —— 无需引导。
     private TestAeStacks() {
     }
 
@@ -80,44 +66,49 @@ public final class TestAeStacks {
     }
 
     private static final class BenchItemList implements IItemList<IAEItemStack> {
+        @Override public appeng.api.storage.data.IAEStackType<IAEItemStack> getStackType() {
+            return appeng.util.item.AEItemStackType.ITEM_STACK_TYPE;
+        }
         private final Map<String, IAEItemStack> byIdentity = new LinkedHashMap<String, IAEItemStack>();
 
-        private void addAmount(IAEItemStack in) {
+        private IAEItemStack recordFor(IAEItemStack in) {
             String k = identity(in);
             if (k == null) {
                 throw new IllegalArgumentException("栈不是 TestAeStacks 造的: " + in);
             }
             IAEItemStack cur = byIdentity.get(k);
             if (cur == null) {
-                byIdentity.put(k, in.copy().setStackSize(in.getStackSize()));
-            } else {
-                cur.setStackSize(Long.valueOf(cur.getStackSize() + in.getStackSize()));
+                cur = in.empty();
+                byIdentity.put(k, cur);
             }
+            return cur;
         }
 
         @Override
         public void add(IAEItemStack stack) {
-            addStorage(stack);
+            if (stack != null) recordFor(stack).add(stack);
         }
 
         @Override
         public void addStorage(IAEItemStack stack) {
             if (stack != null) {
-                addAmount(stack);
+                recordFor(stack).incStackSize(stack.getStackSize());
             }
         }
 
         @Override
         public void addCrafting(IAEItemStack stack) {
             if (stack != null) {
-                addAmount(stack);
+                recordFor(stack).setCraftable(true);
             }
         }
 
         @Override
         public void addRequestable(IAEItemStack stack) {
             if (stack != null) {
-                addAmount(stack);
+                IAEItemStack entry = recordFor(stack);
+                entry.incCountRequestable(stack.getCountRequestable());
+                entry.setCountRequestableCrafts(entry.getCountRequestableCrafts() + stack.getCountRequestableCrafts());
             }
         }
 
@@ -247,7 +238,7 @@ public final class TestAeStacks {
         return it;
     }
 
-    /** 真 ItemStack：{@code Bootstrap.register()} 之后可正常构造（实测）。 */
+    /** 生成与测试物品和 metadata 对应的原版 ItemStack。 */
     static net.minecraft.item.ItemStack mcStack(String id, int damage, long size) {
         try {
             return new net.minecraft.item.ItemStack(item(id), (int) Math.min(size, 64L), damage);

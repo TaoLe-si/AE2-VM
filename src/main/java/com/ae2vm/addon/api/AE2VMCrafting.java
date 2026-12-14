@@ -26,6 +26,9 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.ToLongFunction;
+import appeng.api.networking.crafting.ICraftingCallback;
+import com.ae2vm.addon.v8.VMCraftingJob;
 import java.util.concurrent.Future;
 
 /**
@@ -308,7 +311,7 @@ public final class AE2VMCrafting {
             AEKey what,
             long amount,
             Object strategy) {
-        return calculateAsync(grid, requester, what, amount, strategy);
+        return calculateAsync(grid, what, amount, null);
     }
 
     /**
@@ -321,7 +324,7 @@ public final class AE2VMCrafting {
             AEKey what,
             long amount,
             Object strategy) throws Exception {
-        return calculateAsync(grid, requester, what, amount, strategy).get();
+        return calculateAsync(grid, what, amount, null).get();
     }
 
     /**
@@ -334,12 +337,21 @@ public final class AE2VMCrafting {
         return f;
     }
 
+    // Owned by one request. The future publishes the selected inventory view
+    // together with the completed plan, including after a retry or cache hit.
+    private static final class JobStock {
+        ToLongFunction<IAEItemStack> read;
+    }
+
+    public static CompletableFuture<VMCraftingJob> calculateJob(IGrid grid, AEKey what, long amount,
+            ICraftingCallback callback) {
+        JobStock stock = new JobStock();
+        return calculateAsync(grid, what, amount, stock)
+                .thenApply(plan -> VMCraftingJob.fromPlan(plan, stock.read, callback));
+    }
+
     private static CompletableFuture<ICraftingPlan> calculateAsync(
-            IGrid grid,
-            ICraftingSimulationRequester requester,
-            AEKey what,
-            long amount,
-            Object strategy) {
+            IGrid grid, AEKey what, long amount, JobStock jobStock) {
         ICraftingGrid service = craftingGrid(grid);
         if (service == null) {
             return failedFuture(new IllegalStateException("No crafting service on grid"));
@@ -399,7 +411,7 @@ public final class AE2VMCrafting {
         // ≈ the warm work itself — target <100us. The VM's executing flag guards against
         // blocking the server thread behind a concurrent slow-path execute (ms-scale).
         if (!vm.isExecuting()) {
-            ICraftingPlan warmPlan = tryWarmPlan(vm, grid, storage, topPattern, amount, what);
+            ICraftingPlan warmPlan = tryWarmPlan(vm, grid, storage, topPattern, amount, what, jobStock);
             if (warmPlan != null) {
                 // (v1.13.19 MULTI-JOB STALL) DELIVERABILITY GUARD on the warm path.
                 // The memoized plan replays the PREVIOUS pattern instances verbatim. If a
@@ -427,7 +439,7 @@ public final class AE2VMCrafting {
                 // (v1.13.4) Async-worker warm fallback (reached only when the VM was
                 // busy executing a slow path when the request arrived, or the
                 // server-thread attempt missed).
-                ICraftingPlan warmPlan = tryWarmPlan(vm, grid, storage, topPattern, amount, what);
+                ICraftingPlan warmPlan = tryWarmPlan(vm, grid, storage, topPattern, amount, what, jobStock);
                 if (warmPlan != null) {
                     // (v1.13.19 MULTI-JOB STALL) Same deliverability guard as the
                     // server-thread warm path above (see the comment there).
@@ -445,6 +457,7 @@ public final class AE2VMCrafting {
                 CraftingBytecode requestBytecode = PatternCompiler.compileRequest(grid, topPattern, amount);
                 long c2 = System.nanoTime();
                 com.ae2vm.addon.vm.RealtimeNetworkCraftingSimulationState networkInv = new com.ae2vm.addon.vm.RealtimeNetworkCraftingSimulationState(storage);
+                if (jobStock != null) jobStock.read = networkInv::initialAmount;
                 ChildCraftingSimulationState craftingInventory = new ChildCraftingSimulationState(networkInv);
                 craftingInventory.ignore(toStack(what, 1));
                 long c3 = System.nanoTime();
@@ -550,6 +563,7 @@ public final class AE2VMCrafting {
                             requestBytecode = PatternCompiler.compileRequest(grid, topPattern, amount);
                             // Fresh crafting inventory for the retry
                             com.ae2vm.addon.vm.RealtimeNetworkCraftingSimulationState newNetworkInv = new com.ae2vm.addon.vm.RealtimeNetworkCraftingSimulationState(storage);
+                            if (jobStock != null) jobStock.read = newNetworkInv::initialAmount;
                             craftingInventory = new ChildCraftingSimulationState(newNetworkInv);
                             craftingInventory.ignore(toStack(what, 1));
                             continue;
@@ -622,6 +636,7 @@ public final class AE2VMCrafting {
                                     + "shortfall instead of stalling at 0%).", what, amount);
                         }
                         deliverable = coldChecked != null ? coldChecked : cold;
+                        if (jobStock != null) jobStock.read = coldInv::initialAmount;
                     } catch (Throwable t) {
                         deliverable = rawPlan;
                     }
@@ -846,7 +861,7 @@ public final class AE2VMCrafting {
      */
     private static ICraftingPlan tryWarmPlan(CraftingVM vm, IGrid grid,
                                              com.ae2vm.shim.api.networking.storage.IStorageService storage,
-                                             IPatternDetails topPattern, long amount, AEKey what) {
+                                             IPatternDetails topPattern, long amount, AEKey what, JobStock jobStock) {
         try {
             long w0 = System.nanoTime();
             CraftingBytecode warmRequest = PatternCompiler.compileRequest(grid, topPattern, amount);
@@ -862,6 +877,7 @@ public final class AE2VMCrafting {
             KeyCounter stock = stockForGrid(grid, storage, false);
             long w2 = System.nanoTime();
             ICraftingPlan warmPlan = vm.tryCachedPlan(warmRequest, key -> stock.get(key));
+            KeyCounter verified = stock;
             long w3 = System.nanoTime();
             // v9 (1.17.1): plan.missingItems() 是 MixedStackList — toKeyCounter 读回
             KeyCounter warmMissing = warmPlan == null ? null : toKeyCounter(warmPlan.missingItems());
@@ -871,6 +887,7 @@ public final class AE2VMCrafting {
                 if (warmPlan.missingItems().isEmpty() && !snapshotIsCurrentTick(grid)) {
                     KeyCounter freshStock = stockForGrid(grid, storage, true);
                     warmPlan = vm.tryCachedPlan(warmRequest, key -> freshStock.get(key));
+                    verified = freshStock;
                     w3 = System.nanoTime();
                     if (warmPlan == null || toKeyCounter(warmPlan.missingItems()).get(what) != 0) {
                         return null;
@@ -881,6 +898,10 @@ public final class AE2VMCrafting {
                     "[AE2-VM] WARM #{}: worker={}us (compile={}us, cachedInv={}us, tryCachedPlan={}us)",
                     WARM_REQ.incrementAndGet(), (w3 - w0) / 1000,
                     (w1 - w0) / 1000, (w2 - w1) / 1000, (w3 - w2) / 1000);
+                }
+                if (jobStock != null) {
+                    KeyCounter available = verified;
+                    jobStock.read = item -> available.get(AEItemKey.wrap(item));
                 }
                 return warmPlan;
             }
@@ -1048,7 +1069,10 @@ public final class AE2VMCrafting {
         if (key instanceof com.ae2vm.shim.api.stacks.AEItemKey) {
             com.ae2vm.shim.api.stacks.AEItemKey itemKey = (com.ae2vm.shim.api.stacks.AEItemKey) key;
             net.minecraft.item.Item item = itemKey.getItem();
-            if (item != null) {
+            // A plain stack was already queried above. Avoid constructing an
+            // identical native AE stack for every uncraftable leaf.
+            if (item != null && (itemKey.getTemplate().getItemDamage() != 0
+                    || itemKey.getTemplate().hasTagCompound())) {
                 com.ae2vm.shim.api.stacks.AEItemKey pureKey = com.ae2vm.shim.api.stacks.AEItemKey.of(item);
                 if (pureKey != null) {
                     subs = craftingFor(service, pureKey);

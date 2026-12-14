@@ -16,49 +16,15 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
-/**
- * AE2 VM Crafting Accelerator - Main Mod Class
- *
- * Replaces AE2's recursive crafting calculation with a stack-based virtual machine.
- *
- * PERFORMANCE IMPROVEMENTS:
- * 1. Patterns are compiled ONCE to flat bytecode (no per-request recursion)
- * 2. Execution is simple linear bytecode interpretation (O(n) not O(recursion depth))
- * 3. No stack overflow for deep crafting trees (37+ patterns deep)
- * 4. No repeated pattern lookups during calculation
- * 5. VM instances are cached and reused
- *
- * Architecture:
- * - PatternCompiler: traverses pattern tree ONCE, inlines all sub-patterns
- * - CraftingBytecode: flat, serializable instruction list
- * - CraftingVM: stack-based interpreter, executes bytecode in tight loop
- * - Mixin: hooks into CraftingGridCache.beginCraftingJob / CraftingCPUCluster.submitJob
- *           / DualityInterface.updateCraftingList
- *
- * <p>本 fork 的代码基座是 1.10.2 fork（v9 API shim + rv4 后端桥），FML 生命周期用 1.7.10 那一代
- * 的 API：{@code IEventBus} / {@code FMLJavaModLoadingContext} / {@code ModList} /
- * {@code ForgeConfigSpec} / {@code forgespi.language.IModInfo} 全不存在（都是 1.13+ 的），
- * 所以这里走 {@code @Mod(modid=...)} + {@code @Mod.EventHandler} + {@code Loader} +
- * {@code Configuration}，包名是 {@code cpw.mods.fml}。
- *
- * <p>mixin 的引导由整合包里的 UniMixins 提供：gtnhgradle 在 manifest 里写了
- * {@code TweakClass: org.spongepowered.asm.launch.MixinTweaker} +
- * {@code MixinConfigs: mixins.ae2vm.json}，所以既不需要 1.10.2 那份自带 coremod
- * （{@code AE2VMCoreMod} 在本 fork 已删），也不能在 mod 构造期再注册一次同一份配置。
- */
+/** GTNH item crafting accelerator. UniMixins loads mixins.ae2vm.json. */
 @Mod(modid = AE2VMAddon.MOD_ID, name = AE2VMAddon.MOD_NAME, version = AE2VMAddon.VERSION,
         acceptedMinecraftVersions = "[1.7.10]",
         dependencies = "required-after:appliedenergistics2")
 public class AE2VMAddon {
     public static final String MOD_ID = "ae2vm";
     public static final String MOD_NAME = "AE2 VM";
-    public static final String VERSION = "1.14.2";
+    public static final String VERSION = AE2VMTarget.VERSION;
 
-    // ⚠️ Logger 选型（MIGRATION-PATTERNS §6，每个 MC 版本都不同）：
-    //   1.20.x  → com.mojang.logging.LogUtils.getLogger()      （launcher 自带 com.mojang:logging）
-    //   1.18.x  → org.slf4j.LoggerFactory.getLogger(...)         （launcher 自带 slf4j-api + log4j-slf4j18-impl）
-    //   1.16.x / 1.12.2 → org.apache.logging.log4j.LogManager.getLogger(...)  ← 本 fork
-    // 1.12.2 的启动器只有 log4j 1.2 / log4j-core，既没有 slf4j-api 也没有 mojang-logging。
     public static final Logger LOGGER = LogManager.getLogger(MOD_NAME);
 
     /**
@@ -75,25 +41,12 @@ public class AE2VMAddon {
     /** 运行模式: 'crash'(默认) → 检测到该作者 mod 游戏闪退；'warn' → 只警告不闪退。 */
     private final String blockedMode = readBlockedMode();
 
-    /**
-     * 本 jar 的**支持范围**由构建期写进产物的 {@code ae2vm/support.txt} 给出，不在这里写常量
-     * —— 那样会有第二个真相源。这个文件是 Gradle 按 GTNH 整合包清单（elytra-conventions，
-     * {@code elytra.manifest.version}）展开出来的：清单说 2.8.4 带
-     * {@code rv3-beta-695-GTNH}，支持范围就是它。
-     *
-     * <p>为什么必须钉到具体一版：GTNH 的 AE2 是自家分支、发版极密（rv3-beta-695 是 2025-12-07，
-     * 2026-09-20 已经 rv3-beta-1070），而且中间做过**不兼容重构** —— {@code ICraftingJob} 在
-     * 701~708 之间被泛型化成 {@code ICraftingJob<StackType extends IAEStack<StackType>>}
-     * （700 还是裸接口、708 已带类型参数），我们整层 shim/桥接是按"非泛型 IAEItemStack"写的；
-     * 同时 695→1070 期间三个挂载点各自都有几十次提交（CraftingGridCache 16 /
-     * CraftingCPUCluster 30 / DualityInterface 31），带 {@code CraftingMode} 的那个
-     * {@code beginCraftingJob} 重载到 1070 已经从 6 参变成 7 参（多一个 {@code boolean liteMode}）。
-     */
+    // Build metadata pins this jar to the tested GTNH AE2 release.
     private static final String SUPPORT_TARGET_RESOURCE = "/ae2vm/support.txt";
 
     public AE2VMAddon() {
         checkBlockedMods(); // crash（或 warn）if a blocked author mod is loaded
-        // 启动横幅日志已移除（v1.10.8）——仅保留计算耗时日志，见 CraftingCPUClusterMixin / CraftingVM。
+        // 启动横幅日志已移除（v1.10.8）——仅保留计算耗时日志，见 CraftingVM。
         // AE2 支持范围的检查**不在这里**做：构造期 mod 列表还没填完（同 checkBlockedMods 的
         // "re-check once the mod list is fully populated"），问不到 AE2 版本就会被判成"不支持"
         // 而永久关掉 VM。放到 preInit。
@@ -184,8 +137,7 @@ public class AE2VMAddon {
         String[] target = readSupportTarget();
         String gtnh = target == null ? "未知" : target[0];
         String want = target == null ? null : target[1];
-        int wantBeta = ae2BetaNumber(want);
-        if (wantBeta >= 0 && wantBeta == ae2BetaNumber(found)) {
+        if (matchesTarget(want, found)) {
             LOGGER.info("[AE2-VM] AE2 {} 与本 jar 的构建目标一致 (GTNH {})", found, gtnh);
             return;
         }
@@ -195,6 +147,10 @@ public class AE2VMAddon {
                 + "GTNH 的 AE2 分支改动很大（rv3-beta-701~708 之间把 ICraftingJob 泛型化了），"
                 + "VM 加速已自动关闭，合成走 AE2 原生计算，功能不受影响。"
                 + "要恢复加速，请换与本整合包同版本的 AE2 VM 构建。");
+    }
+
+    static boolean matchesTarget(String expected, String loaded) {
+        return ae2BetaNumber(expected) > 0 && expected.equals(loaded);
     }
 
     /**

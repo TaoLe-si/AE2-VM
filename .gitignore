@@ -5,6 +5,7 @@ eclipse/
 *.iml
 *.class
 *.log
+/logs/
 .gradle/
 run/
 libs/

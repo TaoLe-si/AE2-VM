@@ -23,6 +23,9 @@ import net.minecraft.nbt.NBTTagCompound;
  * 未被生产/测试路径调用的序列化方法直接抛，避免"假装能用"。
  */
 final class BenchItemStack implements IAEItemStack {
+    @Override public appeng.api.storage.data.IAEStackType<IAEItemStack> getStackType() {
+        return appeng.util.item.AEItemStackType.ITEM_STACK_TYPE;
+    }
 
     /** 断言与 identity 记账用的字符串形状：{@code 名字:damage}。 */
     private final String identity;
@@ -30,6 +33,7 @@ final class BenchItemStack implements IAEItemStack {
     private final int damage;
     private long size;
     private long requestable;
+    private long requestableCrafts;
     private boolean craftable;
     private ItemStack definition;
 
@@ -71,7 +75,21 @@ final class BenchItemStack implements IAEItemStack {
     public void add(IAEItemStack stack) {
         if (stack != null) {
             this.size += stack.getStackSize();
+            this.requestable += stack.getCountRequestable();
+            this.requestableCrafts += stack.getCountRequestableCrafts();
+            this.craftable |= stack.isCraftable();
         }
+    }
+
+    @Override
+    public long getCountRequestableCrafts() {
+        return this.requestableCrafts;
+    }
+
+    @Override
+    public IAEItemStack setCountRequestableCrafts(long crafts) {
+        this.requestableCrafts = crafts;
+        return this;
     }
 
     @Override
@@ -110,6 +128,7 @@ final class BenchItemStack implements IAEItemStack {
     public IAEItemStack reset() {
         this.size = 0L;
         this.requestable = 0L;
+        this.requestableCrafts = 0L;
         this.craftable = false;
         return this;
     }
@@ -123,6 +142,7 @@ final class BenchItemStack implements IAEItemStack {
     public IAEItemStack copy() {
         BenchItemStack out = new BenchItemStack(this.identity, this.item, this.damage, this.size);
         out.requestable = this.requestable;
+        out.requestableCrafts = this.requestableCrafts;
         out.craftable = this.craftable;
         return out;
     }
@@ -208,6 +228,12 @@ final class BenchItemStack implements IAEItemStack {
     }
 
     @Override
+    public boolean isSameType(Object other) {
+        if (other instanceof IAEItemStack) return isSameType((IAEItemStack) other);
+        return other instanceof ItemStack && isSameType((ItemStack) other);
+    }
+
+    @Override
     public boolean isSameType(ItemStack other) {
         return other != null && this.item == other.getItem()
                 && this.damage == other.getItemDamage();
@@ -226,6 +252,11 @@ final class BenchItemStack implements IAEItemStack {
     @Override
     public boolean hasTagCompound() {
         return false;
+    }
+
+    @Override
+    public void setTagCompound(NBTTagCompound data) {
+        if (data != null) throw new UnsupportedOperationException("bench stack has no NBT");
     }
 
     @Override
@@ -258,9 +289,33 @@ final class BenchItemStack implements IAEItemStack {
 
     @Override
     public StorageChannel getChannel() {
-        // rv4 的通道是枚举 StorageChannel（不是 v8 的 IStorageChannel）。
-        // 与 Proxy 版一致：原来就没有 handler 分支，返回 null，且没有任何测试路径读它。
-        return null;
+        return StorageChannel.ITEMS;
+    }
+
+    @Override
+    public int getAmountPerUnit() {
+        return 1;
+    }
+
+    @Override
+    public ItemStack getItemStackForNEI() {
+        return getItemStack();
+    }
+
+    @Override
+    public void drawInGui(net.minecraft.client.Minecraft mc, int x, int y) {
+        throw new UnsupportedOperationException("headless bench");
+    }
+
+    @Override
+    public void drawOverlayInGui(net.minecraft.client.Minecraft mc, int x, int y,
+                                 boolean a, boolean b, boolean c, boolean d) {
+        throw new UnsupportedOperationException("headless bench");
+    }
+
+    @Override
+    public void drawOnBlockFace(net.minecraft.world.World world) {
+        throw new UnsupportedOperationException("headless bench");
     }
 
     // ---------------------------------------------------------------- 序列化（测试里不会走）
@@ -282,8 +337,22 @@ final class BenchItemStack implements IAEItemStack {
 
     @Override
     public String getLocalizedName() {
-        // rv3-GTNH 的 IAEStack 比 v8/rv4 多这一个方法（AE2 自家从 Item 的 unlocalized 名取）。
-        // bench 的假栈用 identity 当显示名即可，只影响日志可读性，不参与任何算式。
         return this.identity;
+    }
+
+    @Override
+    public String getUnlocalizedName() {
+        return itemName();
+    }
+
+    @Override
+    public String getDisplayName() {
+        return getLocalizedName();
+    }
+
+    @Override
+    public String getModId() {
+        int separator = itemName().indexOf(':');
+        return separator < 0 ? "bench" : itemName().substring(0, separator);
     }
 }

@@ -1,5 +1,2 @@
-# 本 jar 的构建目标（由 Gradle 在 processResources 阶段按 GTNH 清单展开，不要手改）。
-# 运行期 AE2VMAddon#enforceAe2SupportRange 拿这里的 ae2 与实际加载的 AE2 版本比对：
-# 不一致就把 VM 关掉、合成退回 AE2 原生（不闪退）。
 gtnh=${gtnhVersion}
 ae2=${ae2Version}

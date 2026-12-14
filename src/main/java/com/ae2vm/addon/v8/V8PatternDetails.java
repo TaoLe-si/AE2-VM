@@ -1,8 +1,5 @@
 package com.ae2vm.addon.v8;
 
-import java.util.ArrayList;
-import java.util.List;
-
 import net.minecraft.item.ItemStack;
 import net.minecraft.world.World;
 
@@ -11,21 +8,7 @@ import appeng.api.networking.crafting.ICraftingPatternDetails;
 import appeng.api.storage.data.IAEItemStack;
 import appeng.api.storage.data.IAEStack;
 
-/**
- * Adapts an AE2 v8 (1.16.5) {@link ICraftingPatternDetails} to the v9
- * {@link IPatternDetails} surface the VM core compiles against.
- * <p>
- * v8 pattern semantics vs v9:
- * <ul>
- *   <li>v8 {@code getInputs()/getOutputs()} return aggregated {@code List<IAEItemStack>}
- *       (quantity inside the stack) — v9 returns {@code IInput[]} / {@code IAEStack[]}.</li>
- *   <li>The per-craft consumption is the input stack size, which maps directly onto
- *       v9's {@code IInput#getMultiplier()}.</li>
- *   <li>v8 has no container-item API on the pattern; the container item is derived from
- *       the input item itself ({@code ItemStack#getContainerItem()}), matching what AE2's
- *       own {@code CraftingTreeProcess} does with {@code hasContainerItem}.</li>
- * </ul>
- */
+/** Adapts item-only GTNH patterns to the VM's input slot model. */
 public final class V8PatternDetails implements IPatternDetails {
 
     private final ICraftingPatternDetails delegate;
@@ -35,20 +18,26 @@ public final class V8PatternDetails implements IPatternDetails {
     public V8PatternDetails(ICraftingPatternDetails delegate) {
         this.delegate = delegate;
 
-        // uel(1.12.2) 的 ICraftingPatternDetails 是数组版：getInputs()/getOutputs() 是**逐槽**的，
-        // getCondensedInputs()/getCondensedOutputs() 才是按物品合并、数量求和的表 ——
-        // 与 v8(1.16) 那个 List getInputs() 同语义。§22 的量纲契约要求这里必须取 condensed。
-        IAEItemStack[] rawInputs = delegate.getCondensedInputs();
+        if (delegate.isInputOnly()) throw new UnsupportedOperationException("Input-only pattern");
+        // The legacy getCondensedInputs() can hide fluid inputs on modern GTNH.
+        // Preserve the complete pattern or delegate the entire request to AE2.
+        IAEStack<?>[] rawInputs = delegate.getCondensedAEInputs();
+        IAEStack<?>[] rawOutputs = delegate.getCondensedAEOutputs();
+        if (rawInputs == null || rawOutputs == null || rawOutputs.length == 0) {
+            throw new UnsupportedOperationException("Incomplete pattern");
+        }
         this.inputs = new IInput[rawInputs.length];
         for (int i = 0; i < rawInputs.length; i++) {
-            this.inputs[i] = new V8Input(this.delegate, rawInputs[i]);
+            if (!(rawInputs[i] instanceof IAEItemStack)
+                    || ((IAEItemStack) rawInputs[i]).getItem() instanceof appeng.items.misc.ItemTunnelPattern) {
+                throw new UnsupportedOperationException("Native input type or tunnel pattern");
+            }
+            this.inputs[i] = new V8Input(delegate, (IAEItemStack) rawInputs[i]);
         }
-
-        IAEItemStack[] rawOutputs = delegate.getCondensedOutputs();
-        this.outputs = new IAEStack[rawOutputs.length];
-        for (int i = 0; i < rawOutputs.length; i++) {
-            this.outputs[i] = rawOutputs[i];
+        for (IAEStack<?> output : rawOutputs) {
+            if (!(output instanceof IAEItemStack)) throw new UnsupportedOperationException("Native output type");
         }
+        this.outputs = rawOutputs.clone();
     }
 
     /** The wrapped v8 pattern — needed when handing craft counts to the v8 crafting CPU. */
@@ -70,7 +59,7 @@ public final class V8PatternDetails implements IPatternDetails {
      *
      * <p>WHY 必须让路而不是"降级支持"：这类样板每次运行的产出是概率性的，跑几次由它自己的
      * {@code plannedAttempts(requiredSuccesses)} 决定 —— statpatterns 是 mixin 进 AE2 **v2 计算器**
-     * （{@code CraftableItemResolver$CraftFromPatternTask}，GTNH 695 默认走 v2）把那里的
+     * （{@code CraftableItemResolver$CraftFromPatternTask}，GTNH 的标准计算路径）把那里的
      * {@code Platform.ceilDiv} 换成放大次数的。我们的 VM 只会按 {@code ceil(请求/单次产出)} 算
      * {@code times}，接手就等于把放大那一层**静默丢掉**：p=0.8 要 10 个货它只排 13→10 次运行，
      * 机器少跑、货出不够，还被我们记成"缺料"。所以命中就整单交回 AE2 原生（那条路径上它的 mixin 生效）。
@@ -151,23 +140,11 @@ public final class V8PatternDetails implements IPatternDetails {
 
         @Override
         public IAEStack[] getPossibleInputs() {
-            List<IAEItemStack> possible = new ArrayList<>();
-            possible.add(this.template);
-            // rv4(1.10.2) **没有**多候选输入可枚举：合成接口全量签名里只有 getPattern /
-            // isValidItemForSlot / isCraftable / getInputs / getCondensedInputs /
-            // getCondensedOutputs / getOutputs / canSubstitute / getOutput / getPriority，
-            // 整个 rv4 jar 里那个方法名的字面量命中数是 0 —— 字典与多选输入这一代根本还没有。
-            // AE2 自家 CraftingTreeNode.request() 在 canSubstitute() 分支也只对 this.what 做
-            // findFuzzy(what, IGNORE_ALL)，所以候选键就是 template 这一个，模糊维度交给下游
-            // KeyCounter.findFuzzy —— 与 1.15.2 / 1.16.1 / 1.16.2 / 1.16.3 四个兄弟 fork 同一口径
-            // （那四版的 V8BridgeQuantityTest 也是另写的一套 7 条，钉住"候选归一成 1"）。
-            IAEStack[] out = possible.toArray(new IAEStack[0]);
-            for (int i = 0; i < out.length; i++) {
-                IAEItemStack variant = ((IAEItemStack) out[i]).copy();
-                variant.setStackSize(1L);
-                out[i] = variant;
-            }
-            return out;
+            // GTNH validates substitutes against a world and a slot index. Use
+            // only the exact template here. Unresolved substitutions go to AE2.
+            IAEItemStack copy = template.copy();
+            copy.setStackSize(1L);
+            return new IAEStack[]{copy};
         }
 
         @Override
