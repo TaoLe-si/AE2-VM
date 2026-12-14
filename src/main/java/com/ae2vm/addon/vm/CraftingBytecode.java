@@ -208,8 +208,9 @@ public class CraftingBytecode {
         }
         
         /** Marks the next CALL_BY_KEY as coming from a replacement-enabled (fuzzy) input slot. */
-        public void emitFuzzySlot() {
+        public void emitFuzzySlot(int inputIndex) {
             emit(Opcode.FUZZY_SLOT);
+            emitShort(inputIndex);
         }
         
         public void emitInsertOutput(int constantIndex) {
