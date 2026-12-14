@@ -45,9 +45,12 @@ public interface BenchInputAccess extends IPatternDetails.IInput {
         return out;
     }
 
-    /** v9 surface: bench keys never reach isValid on the AE2 runtime path. */
+    /** The production planner validates a substitute against this particular slot. */
     @Override
     default boolean isValid(appeng.api.storage.data.IAEStack input, net.minecraft.world.World level) {
+        for (appeng.api.storage.data.IAEStack candidate : getPossibleInputs()) {
+            if (candidate != null && candidate.equals(input)) return true;
+        }
         return false;
     }
 
