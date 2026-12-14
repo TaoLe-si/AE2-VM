@@ -10,11 +10,12 @@ plugins {
 // 版本与产物名
 // gtnhgradle 用 `git describe` 推 version（Probability-Pattern 的产物就是
 // statpatterns-aa751b2-1-7-10+aa751b2356-dirty.jar）。本项目 13 个 fork 统一
-// mod_version=1.14.1、产物名一律 ae2vm-<ver>_forge_<mc>，所以在插件应用之后显式覆盖
+// mod_version=1.14.2、产物名一律 ae2vm-<ver>_forge_<mc>，所以在插件应用之后显式覆盖
 // （写在 plugins{} 之前会被插件的 convention 盖掉）。
 // ---------------------------------------------------------------------------
-version = "1.14.1_forge_1.7.10_gtnh"
-base.archivesName.set("ae2vm")
+version = providers.gradleProperty("modVersion").get() + "_forge_1.7.10_gtnh"
+val blockedMode = providers.gradleProperty("blockedMode").orElse("crash")
+base.archivesName.set(blockedMode.map { if (it == "warn") "ae2vm-nodetect" else "ae2vm" })
 
 // ---------------------------------------------------------------------------
 // 全量基准（1.7.10 用 gtnhgradle → Gradle 9.3.1，有原生 JUnit Platform 支持，
@@ -36,6 +37,10 @@ tasks.test {
 // 值全部来自清单（elytra.manifest.version），所以这里没有第二个真相源。
 // ---------------------------------------------------------------------------
 tasks.named<ProcessResources>("processResources") {
+    inputs.property("blockedMode", blockedMode)
+    filesMatching("ae2vm/blockedmode.txt") {
+        expand(mapOf("blockedMode" to blockedMode.get()))
+    }
     val target = elytraModpackVersion
     filesMatching("ae2vm/support.txt") {
         expand(
