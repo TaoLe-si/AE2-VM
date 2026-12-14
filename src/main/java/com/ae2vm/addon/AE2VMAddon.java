@@ -52,7 +52,7 @@ import java.util.Set;
 public class AE2VMAddon {
     public static final String MOD_ID = "ae2vm";
     public static final String MOD_NAME = "AE2 VM";
-    public static final String VERSION = "1.14.1";
+    public static final String VERSION = "1.14.2";
 
     // ⚠️ Logger 选型（MIGRATION-PATTERNS §6，每个 MC 版本都不同）：
     //   1.20.x  → com.mojang.logging.LogUtils.getLogger()      （launcher 自带 com.mojang:logging）

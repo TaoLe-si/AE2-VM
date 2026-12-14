@@ -234,9 +234,9 @@ public class CraftingVM {
     private KeyCounter executeStartStock;
     // (v1.12.x GTL FAST PATH) Memoized PLAN from the previous full slow-path execute.
     // Reused on warm requests with the same (outputKey, rootCraftTimes, patternVersion)
-    // when every used key is a PURE LEAF (no pattern → stock-independent) and current
-    // stock still covers the used amounts (leaf stock guard). Correct by construction:
-    // the cached values are literally what the slow path produced.
+    // when current stock covers the reservations. For mixed plans with a
+    // stock-sensitive craftable input, also check the saved candidate quantities.
+    // Never include crafted byproducts in the user-visible emitted item list.
     private AEKey fastPlanKey;
     private long fastPlanRootCraftTimes;
     private long fastPlanBytes;
@@ -247,6 +247,8 @@ public class CraftingVM {
     private KeyCounter fastPlanSelfProduced;
     /** (v1.15.x PERF2) True iff the memoized plan has NO used key that is craftable but not fully self-produced (stock-sensitive). Precomputed at store time. */
     private boolean fastPlanSelfEmitOk;
+    private AEKey[] replacementStockKeys;
+    private long[] replacementStockAmounts;
     /** (v1.15.x PERF2) Deliver amount the memoized plan was built for — equal requests return the memoized plan object directly. */
     private long fastPlanDeliver;
     /** (v1.15.x PERF2) Raw parallel arrays of the memoized plan's used keys/amounts — iterator-free O(1) stock guard. */
@@ -324,13 +326,20 @@ public class CraftingVM {
     // applyOrdered collapses its used demand to a one-time seed.
     private Map<AEKey, Map<AEKey, long[]>> selfAdjacentKeys;
     private boolean extractIsClaim; // RETURN sets this; next EXTRACT skips usedItems (sub-craft claim)
-    // (v1.10.x video fix) Set by FUZZY_SLOT and consumed by the NEXT CALL_BY_KEY: the
-    // dispatch comes from a replacement-enabled (fuzzy) input slot, so substitute
-    // variants may satisfy it (leaf availability + fuzzy stock aggregation). Exact
-    // slots (single possible input) leave it false — only the primary key may satisfy
-    // them, otherwise AE2's CPU execution stalls on a plan that extracts a substitute
-    // the exact pattern cannot consume.
-    private boolean currentSlotFuzzy;
+    private IPatternDetails.IInput currentReplacementSlot;
+    private boolean hasReplacementDemand;
+
+    /** Keep each choice bound to its originating slot, including across cached bundle replays. */
+    private static final class ReplacementDemand {
+        final AEKey key;
+        final IPatternDetails.IInput input;
+
+        ReplacementDemand(AEKey key, IPatternDetails.IInput input) {
+            this.key = key;
+            this.input = input;
+        }
+    }
+
     // (v1.9.5) Network stock consumed via the stock-aware sub-craft branch (fromStock),
     // per key. Parent bundles ALSO recorded that stock in their `used` demand during
     // capture (EXTRACT read it from the sandbox), so without subtracting it here the
@@ -373,14 +382,16 @@ public class CraftingVM {
         final Bundle bundleBefore;
         final long savedReq;
         final java.util.Map<AEKey, Long> subCalls;
-        final java.util.Map<AEKey, Long> fuzzySubCalls;
+        final Map<ReplacementDemand, Long> fuzzySubCalls;
+        final Map<ReplacementDemand, Long> replacementLeaves;
         final boolean cycleCut;
 
         CallFrame(int returnPc, byte[] code, AEKey[] constantPool,
                   IPatternDetails[] patternPool, AEKey resolvingKey,
                   AEKey bundleKey, Bundle bundleBefore, long savedReq,
                   java.util.Map<AEKey, Long> subCalls,
-                  java.util.Map<AEKey, Long> fuzzySubCalls, boolean cycleCut) {
+                  Map<ReplacementDemand, Long> fuzzySubCalls,
+                  Map<ReplacementDemand, Long> replacementLeaves, boolean cycleCut) {
             this.returnPc = returnPc;
             this.code = code;
             this.constantPool = constantPool;
@@ -391,18 +402,19 @@ public class CraftingVM {
             this.savedReq = savedReq;
             this.subCalls = subCalls;
             this.fuzzySubCalls = fuzzySubCalls;
+            this.replacementLeaves = replacementLeaves;
             this.cycleCut = cycleCut;
         }
         CallFrame(int returnPc, byte[] code, AEKey[] constantPool,
                   IPatternDetails[] patternPool, AEKey resolvingKey) {
-            this(returnPc, code, constantPool, patternPool, resolvingKey, null, null, 0, null, null, false);
+            this(returnPc, code, constantPool, patternPool, resolvingKey, null, null, 0, null, null, null, false);
         }
         /** (Java 8) record-style accessors kept so call sites read the same as on 1.17.1+. */
         AEKey bundleKey() { return this.bundleKey; }
         boolean cycleCut() { return this.cycleCut; }
         CallFrame withBundle(AEKey key, Bundle before, long req) {
             return new CallFrame(returnPc, code, constantPool, patternPool, resolvingKey, key, before, req,
-                    new java.util.HashMap<>(), new java.util.HashMap<>(), false);
+                    new java.util.HashMap<>(), new java.util.LinkedHashMap<>(), new java.util.LinkedHashMap<>(), false);
         }
         // Records a directly-resolved sub-call (key, item-amount) on a dispatch frame.
         CallFrame recordSubCall(AEKey k, long r) {
@@ -413,7 +425,7 @@ public class CraftingVM {
         // (fuzzy) input slot. The aggregation may satisfy ONLY this portion of the
         // child's demand with substitute-variant stock; exact slots can only use the
         // primary key (otherwise AE2's CPU execution stalls).
-        CallFrame recordFuzzySubCall(AEKey k, long r) {
+        CallFrame recordFuzzySubCall(ReplacementDemand k, long r) {
             if (fuzzySubCalls != null) fuzzySubCalls.merge(k, r, Long::sum);
             return this;
         }
@@ -424,7 +436,7 @@ public class CraftingVM {
         // fake output instead of the network stock (used=0 false plans).
         CallFrame withCycleCut() {
             return new CallFrame(returnPc, code, constantPool, patternPool, resolvingKey,
-                    bundleKey, bundleBefore, savedReq, subCalls, fuzzySubCalls, true);
+                    bundleKey, bundleBefore, savedReq, subCalls, fuzzySubCalls, replacementLeaves, true);
         }
     }
     
@@ -455,14 +467,9 @@ public class CraftingVM {
         // craft) is crafted ONCE for the whole request instead of once per parent craft
         // (the 1000 energy-tablet → 625M alloy / 78M redstone bug). (v1.8.18)
         final Map<AEKey, BigInteger> itemNeeds = new java.util.concurrent.ConcurrentHashMap<>();
-        // (v1.10.x video fix) FUZZY sub-pattern ITEM needs: the portion of `itemNeeds`
-        // that was demanded by a REPLACEMENT-ENABLED (fuzzy) input slot. Only this
-        // portion may be satisfied by substitute-variant stock in the stock-aware
-        // aggregation; an EXACT slot (single possible input) can only use its primary
-        // key, otherwise the plan extracts a substitute the exact pattern cannot consume
-        // and AE2's CPU execution stalls (the 2026-08-09 video bug). Populated from
-        // CallFrame.fuzzySubCalls in the RETURN handler, parallel to `itemNeeds`.
-        final Map<AEKey, BigInteger> fuzzyItemNeeds = new java.util.concurrent.ConcurrentHashMap<>();
+        // Per-craft dependencies and leaves that have encoded replacement candidates.
+        Map<ReplacementDemand, BigInteger> fuzzyItemNeeds = java.util.Collections.emptyMap();
+        Map<ReplacementDemand, Long> replacementLeaves = java.util.Collections.emptyMap();
         // (v1.10.x CATALYST) ONE-TIME catalyst/container seed demands (key → seed amount),
         // required once per BATCH, NOT scaled by craft count. A `returned` input (e.g. a
         // crafting template / greenhouse block) is handed back unchanged after every firing,
@@ -486,7 +493,8 @@ public class CraftingVM {
             patterns.forEach((k, v) -> b.patterns.put(k, v.multiply(factor)));
             needs.forEach((k, v) -> b.needs.put(k, v.multiply(factor)));
             itemNeeds.forEach((k, v) -> b.itemNeeds.put(k, v.multiply(factor)));
-            fuzzyItemNeeds.forEach((k, v) -> b.fuzzyItemNeeds.put(k, v.multiply(factor)));
+            b.fuzzyItemNeeds = fuzzyItemNeeds;
+            b.replacementLeaves = replacementLeaves;
             // Seeds are one-time per batch — do NOT multiply them (catalyst/returned input).
             seeds.forEach((k, v) -> b.seeds.put(k, v));
             // Durability is a rate (amount × ceil(times/uses)) — do NOT multiply the rate.
@@ -497,7 +505,7 @@ public class CraftingVM {
         boolean isEmpty() {
             return bytes.signum() == 0 && used.isEmpty() && emitted.isEmpty() && missing.isEmpty() 
                 && internal.isEmpty() && patterns.isEmpty() && needs.isEmpty() && itemNeeds.isEmpty()
-                && fuzzyItemNeeds.isEmpty() && seeds.isEmpty() && durability.isEmpty();
+                && fuzzyItemNeeds.isEmpty() && replacementLeaves.isEmpty() && seeds.isEmpty() && durability.isEmpty();
         }
     }
     
@@ -713,12 +721,7 @@ public class CraftingVM {
         // ceil(totalDemand/4) instead of totalDemand crafts), matching AE2's
         // times = ceil(totalRequestedItems / craftedPerPattern).
         Map<AEKey, BigInteger> itemDemand = new HashMap<>();
-        // (v1.10.x video fix) The portion of each child's item demand that was demanded
-        // by REPLACEMENT-ENABLED (fuzzy) input slots. Only this portion may be satisfied
-        // by substitute-variant stock in the stock-aware branch; EXACT slots (single
-        // possible input) can only use the primary key, otherwise the plan extracts a
-        // substitute the exact pattern cannot consume and AE2's CPU execution stalls.
-        Map<AEKey, BigInteger> fuzzyItemDemand = new HashMap<>();
+        Map<AEKey, Map<ReplacementDemand, BigInteger>> replacementDemands = null;
         Deque<AEKey> queue = new ArrayDeque<>();
         total.put(outputKey, BigInteger.valueOf(rootCraftTimes));
         queue.add(outputKey);
@@ -727,7 +730,26 @@ public class CraftingVM {
             BigInteger pCrafts = total.getOrDefault(p, BigInteger.ZERO);
             Bundle[] pArr = bundleCache.get(p);
             if (pArr == null || pArr[0] == null) continue;
-            for (java.util.Map.Entry<com.ae2vm.shim.api.stacks.AEKey, java.math.BigInteger> e : pArr[0].itemNeeds.entrySet()) {
+            java.util.Set<Map.Entry<AEKey, BigInteger>> directNeeds = pArr[0].itemNeeds.entrySet();
+            Iterable<Map.Entry<AEKey, BigInteger>> orderedNeeds = directNeeds;
+            if (pCrafts.signum() > 0 && !pArr[0].fuzzyItemNeeds.isEmpty()) {
+                hasReplacementDemand = true;
+                if (replacementDemands == null) replacementDemands = new HashMap<>();
+                for (Map.Entry<ReplacementDemand, BigInteger> entry : pArr[0].fuzzyItemNeeds.entrySet()) {
+                    ReplacementDemand slot = entry.getKey();
+                    replacementDemands.computeIfAbsent(slot.key, ignored -> new java.util.LinkedHashMap<>())
+                            .merge(slot, pCrafts.multiply(entry.getValue()), BigInteger::add);
+                }
+                // Give exact siblings first use of their own stock before a flexible
+                // sibling can reserve it as an alternative.
+                if (directNeeds.size() > 1) {
+                    Map<AEKey, Map<ReplacementDemand, BigInteger>> demandsByKey = replacementDemands;
+                    java.util.List<Map.Entry<AEKey, BigInteger>> sorted = new java.util.ArrayList<>(directNeeds);
+                    sorted.sort(java.util.Comparator.comparing(entry -> demandsByKey.containsKey(entry.getKey())));
+                    orderedNeeds = sorted;
+                }
+            }
+            for (Map.Entry<AEKey, BigInteger> e : orderedNeeds) {
                 AEKey c = e.getKey();
                 if (c.equals(p)) continue;
                 // DIVERGENT 2-CYCLE FIX (dust_steel <-> ingot_steel smelting/pulverizing):
@@ -745,13 +767,6 @@ public class CraftingVM {
                 if (total.containsKey(c)) continue;
                 BigInteger add = pCrafts.multiply(e.getValue());
                 if (add.signum() != 0) itemDemand.merge(c, add, BigInteger::add);
-                // (v1.10.x video fix) Accumulate the fuzzy (replacement-enabled) portion of
-                // this parent's demand for the child — caps at the child's total demand below.
-                BigInteger fuzzyPerCraft = pArr[0].fuzzyItemNeeds.getOrDefault(c, BigInteger.ZERO);
-                if (fuzzyPerCraft.signum() != 0) {
-                    BigInteger fadd = pCrafts.multiply(fuzzyPerCraft);
-                    if (fadd.signum() != 0) fuzzyItemDemand.merge(c, fadd, BigInteger::add);
-                }
                 int rem = parentCount.merge(c, 0, Integer::sum) - 1;
                 parentCount.put(c, rem);
                 if (rem == 0) {
@@ -761,143 +776,39 @@ public class CraftingVM {
                         missingItems.add(c, toLongSafe(demand, "agg-miss:" + c));
                     } else {
                         long opc = outputPerCraftOf(c, cArr[0]);
-                        // STOCK-AWARE SUB-CRAFT (v1.9.x): AE2 native extracts the available
-                        // network stock of a sub-item BEFORE crafting it, and crafts only the
-                        // deficit. The VM used to craft the FULL demand, so a sub-item already
-                        // sitting in stock (e.g. 14974 pellet_polonium) was still crafted → its
-                        // whole recipe chain got pulled in → spurious missing (polonium gas:
-                        // no pattern, no stock) that native AE2 never shows.
-                        // (v1.9.13) FUZZY GROUP STOCK (the gray-wool bug): a pattern input with
-                        // item/fluid replacement encodes MULTIPLE acceptable variants
-                        // (getPossibleInputs() returns [gray_wool, white_wool]). The PRIMARY c
-                        // may have NO stock while a substitute (white) sits in the network.
-                        // AE2's missing-check must treat the WHOLE group's stock as satisfying
-                        // the slot, and craft the primary only for the deficit. Previously
-                        // realStockOf(c) looked at ONLY the primary's own stock, so a stocked
-                        // substitute was ignored → the primary got crafted in full (pulling its
-                        // recipe chain) AND the parent's per-craft EXTRACT of the substitute was
-                        // scaled up → false "missing white_wool" even though the pattern exists
-                        // ("有样板却报缺失" / "1x vs 2x" quantity boundary).
-                        // (v1.10.x) PROCESSING-RECIPE DEFAULT FUZZY: processing recipe inputs
-                        // also count the item's FULL fuzzy family (any NBT variant) as stock —
-                        // a greenhouse block stored under a different NBT still satisfies the
-                        // fake-craft slot (GTL greenhouse / Mystical Agriculture essence).
-                        // (v1.10.x video fix) Stock-aware sub-craft with EXACT-vs-FUZZY slot
-                        // split. Two kinds of "fuzzy" variants must be treated differently:
-                        //   - SAME-ITEM NBT variants (processing-recipe default fuzzy): a
-                        //     processing slot extracts them via findFuzzyTemplates, so they are
-                        //     usable by ANY slot — fold them into the primary stock.
-                        //   - DIFFERENT-ITEM replacement variants (item/fluid replacement,
-                        //     getPossibleInputs() > 1): usable ONLY by a replacement-ENABLED
-                        //     slot. An EXACT slot (single possible input) can only use its
-                        //     PRIMARY key; applying the global fuzzy group to it made the plan
-                        //     extract a substitute the exact pattern cannot consume and AE2's
-                        //     CPU execution stalled at zero progress (the 2026-08-09 video bug).
-                        // The fuzzy (replacement-enabled) portion of the demand is tracked per
-                        // child in fuzzyItemDemand from the captured fuzzyItemNeeds.
-                        java.util.Set<AEKey> replacementGroup = PatternCompiler.getFuzzyGroup(c);
-                        boolean hasReplacement = replacementGroup.size() > 1;
-                        // Primary-equivalent stock: the primary key + same-item NBT variants
-                        // (processing default fuzzy). Usable by exact AND fuzzy slots.
-                        long primaryStock = realStockOf(c);
-                        java.util.Set<AEKey> nbtVariants = new java.util.HashSet<>();
-                        if (PatternCompiler.isProcessingInput(c)) {
+                        // The sandbox is shared by all children. Reserve only the amount it
+                        // actually yielded so a stack cannot serve two child demands.
+                        long baseRequest = toLongSafe(demand, "stock-demand");
+                        long fromStock = reserveIntermediate(c, baseRequest);
+                        if (fromStock < baseRequest && PatternCompiler.isProcessingInput(c)) {
                             ensureRealStockSnapshot();
-                            if (realStockCache != null) {
-                                for (com.ae2vm.shim.util.Object2LongMap.Entry<com.ae2vm.shim.api.stacks.AEKey> fe : realStockCache.findFuzzy(c,
-                                        appeng.api.config.FuzzyMode.IGNORE_ALL)) {
-                                    AEKey v = fe.getKey();
-                                    if (v.equals(c) || replacementGroup.contains(v)) continue;
-                                    nbtVariants.add(v);
-                                    primaryStock += realStockOf(v);
-                                }
-                            }
-                        }
-                        // Different-item replacement variants — usable ONLY by fuzzy slots.
-                        long substituteStock = 0;
-                        if (hasReplacement) {
-                            for (AEKey v : replacementGroup) {
-                                if (v.equals(c)) continue;
-                                substituteStock += realStockOf(v);
-                            }
-                        }
-                        // Split demand by slot kind (capped at the total demand).
-                        BigInteger fuzzyDemand = fuzzyItemDemand.getOrDefault(c, BigInteger.ZERO);
-                        if (fuzzyDemand.signum() < 0) fuzzyDemand = BigInteger.ZERO;
-                        if (fuzzyDemand.compareTo(demand) > 0) fuzzyDemand = demand;
-                        BigInteger exactDemand = demand.subtract(fuzzyDemand);
-                        long fromStock = 0;
-                        // Primary stock satisfies EXACT demand first (exact slots can only use
-                        // the primary), then the remaining primary stock covers fuzzy demand.
-                        long primaryForExact = 0, primaryForFuzzy = 0;
-                        if (primaryStock > 0 && demand.signum() > 0) {
-                            primaryForExact = Math.min(primaryStock, toLongSafe(exactDemand, "prim-exact:" + c));
-                            primaryForFuzzy = Math.min(primaryStock - primaryForExact,
-                                    toLongSafe(fuzzyDemand, "prim-fuzzy:" + c));
-                            long consumedPrimary = primaryForExact + primaryForFuzzy;
-                            if (consumedPrimary > 0) {
-                                // Distribute across the primary + same-item NBT variants so the
-                                // plan's usedItems names the ACTUAL variant the network holds.
-                                long remaining = consumedPrimary;
-                                java.util.List<AEKey> primaries = new java.util.ArrayList<>(nbtVariants.size() + 1);
-                                primaries.add(c);
-                                primaries.addAll(nbtVariants);
-                                for (AEKey v : primaries) {
-                                    long s = realStockOf(v);
-                                    if (s <= 0) continue;
-                                    long take = Math.min(remaining, s);
-                                    if (take <= 0) continue;
-                                    // STOCK-AWARE SUB-CRAFT FIX (v1.8.23): record the real
-                                    // network stock directly as network-used so the CPU extracts
-                                    // it at submit time. Still consume what the sandbox sim
-                                    // actually holds so later used-extraction stays consistent.
-                                    usedItems.add(v, take);
-                                    simExtract(simulation, v, take, Actionable.MODULATE);
-                                    // Zero the parents' captured used[v] for the consumed amount
-                                    // (the parent's EXTRACT read the same stock during capture).
-                                    stockFromNetwork.merge(v, BigInteger.valueOf(take), BigInteger::add);
-                                    remaining -= take;
-                                }
-                                fromStock += consumedPrimary;
-                            }
-                        }
-                        // Different-item substitute stock satisfies ONLY the still-remaining
-                        // FUZZY demand (replacement-enabled slots only).
-                        long remainingFuzzy = Math.max(0L,
-                                toLongSafe(fuzzyDemand.subtract(BigInteger.valueOf(primaryForFuzzy)),
-                                        "rem-fuzzy:" + c));
-                        long substituteForFuzzy = 0;
-                        if (remainingFuzzy > 0 && substituteStock > 0) {
-                            substituteForFuzzy = Math.min(remainingFuzzy, substituteStock);
-                            long remaining = substituteForFuzzy;
-                            for (AEKey v : replacementGroup) {
-                                if (v.equals(c)) continue;
-                                long s = realStockOf(v);
-                                if (s <= 0) continue;
-                                long take = Math.min(remaining, s);
-                                if (take <= 0) continue;
-                                usedItems.add(v, take);
-                                simExtract(simulation, v, take, Actionable.MODULATE);
-                                remaining -= take;
-                            }
-                            fromStock += substituteForFuzzy;
-                        }
-                        // Zero the parents' captured used[replacement-variant]: the variant is a
-                        // finite one-time pool, consumed here — but only the FUZZY portion of
-                        // the demand, so exact-slot parents keep their primary demand intact.
-                        // The shared pool drains across sibling parents (each subtracts only
-                        // what it recorded). NBT variants were already zeroed above (by take).
-                        if (hasReplacement) {
-                            long poolAdd = toLongSafe(fuzzyDemand, "pool:" + c);
-                            if (poolAdd > 0) {
-                                for (AEKey v : replacementGroup) {
-                                    if (v.equals(c)) continue;
-                                    stockFromNetwork.merge(v, BigInteger.valueOf(poolAdd), BigInteger::add);
+                            for (com.ae2vm.shim.util.Object2LongMap.Entry<AEKey> entry : realStockCache.findFuzzy(c, appeng.api.config.FuzzyMode.IGNORE_ALL)) {
+                                AEKey variant = entry.getKey();
+                                if (!variant.equals(c)) {
+                                    fromStock += reserveIntermediate(variant, baseRequest - fromStock);
+                                    if (fromStock == baseRequest) break;
                                 }
                             }
                         }
                         BigInteger netDeficit = demand.subtract(BigInteger.valueOf(fromStock));
-                        if (netDeficit.signum() < 0) netDeficit = BigInteger.ZERO;
+                        Map<ReplacementDemand, BigInteger> slots = replacementDemands == null ? null : replacementDemands.get(c);
+                        if (slots != null && netDeficit.signum() > 0) {
+                            // Assign stock of the primary to exact slots first. Then apply
+                            // the still-needed alternatives in each originating slot's order.
+                            BigInteger fuzzyTotal = BigInteger.ZERO;
+                            for (BigInteger slotDemand : slots.values()) fuzzyTotal = fuzzyTotal.add(slotDemand);
+                            BigInteger primaryForFuzzy = BigInteger.valueOf(fromStock)
+                                    .subtract(demand.subtract(fuzzyTotal)).max(BigInteger.ZERO);
+                            for (Map.Entry<ReplacementDemand, BigInteger> slot : slots.entrySet()) {
+                                BigInteger covered = primaryForFuzzy.min(slot.getValue());
+                                primaryForFuzzy = primaryForFuzzy.subtract(covered);
+                                long needed = toLongSafe(slot.getValue().subtract(covered).min(netDeficit),
+                                        "replacement-demand");
+                                long viaAlternative = consumeReplacement(slot.getKey(), needed, true);
+                                netDeficit = netDeficit.subtract(BigInteger.valueOf(viaAlternative));
+                                if (netDeficit.signum() == 0) break;
+                            }
+                        }
                         BigInteger crafts = netDeficit.add(BigInteger.valueOf(opc - 1)).divide(BigInteger.valueOf(opc));
                         total.put(c, crafts);
                         queue.add(c);
@@ -1710,10 +1621,59 @@ public class CraftingVM {
         return 1;
     }
 
-    /** Real network stock of a key (live inventory, incl. fluids/gases), O(1) cached. */
     private long realStockOf(AEKey key) {
         ensureRealStockSnapshot();
         return realStockCache.get(key);
+    }
+
+    private long reserveIntermediate(AEKey key, long requested) {
+        if (requested <= 0) return 0;
+        ensureRealStockSnapshot();
+        long available = realStockCache.get(key) - usedItems.get(key);
+        if (available <= 0) return 0;
+        long taken = simExtract(simulation, key, Math.min(requested, available), Actionable.MODULATE);
+        if (taken > 0) {
+            usedItems.add(key, taken);
+            stockFromNetwork.merge(key, BigInteger.valueOf(taken), BigInteger::add);
+        }
+        return taken;
+    }
+
+    /** Consume physical candidates in the encoded order, in whole template units. */
+    private long consumeReplacement(ReplacementDemand demand, long requested, boolean alternativesOnly) {
+        if (requested <= 0) return 0;
+        GenericStack[] candidates = wrapPossible(demand.input);
+        long primaryUnit = 0;
+        for (GenericStack candidate : candidates) {
+            if (candidate != null && demand.key.equals(candidate.what())) {
+                primaryUnit = candidate.amount();
+                break;
+            }
+        }
+        if (primaryUnit <= 0) return 0;
+        long remaining = requested / primaryUnit;
+        if (remaining == 0) return 0;
+        for (GenericStack candidate : candidates) {
+            if (candidate == null || candidate.what() == null || candidate.amount() <= 0) continue;
+            AEKey key = candidate.what();
+            if (alternativesOnly && key.equals(demand.key)) continue;
+            if (!demand.input.isValid(key.toStack(candidate.amount()), null)) continue;
+            long unit = candidate.amount();
+            long available = simExtract(simulation, key, Long.MAX_VALUE, Actionable.SIMULATE);
+            if (alternativesOnly) {
+                ensureRealStockSnapshot();
+                available = Math.min(available, realStockCache.get(key) - usedItems.get(key));
+            }
+            long units = Math.min(remaining, available / unit);
+            if (units <= 0) continue;
+            long taken = simExtract(simulation, key, units * unit, Actionable.MODULATE);
+            long internal = alternativesOnly ? 0 : Math.min(taken, simInternal.get(key));
+            if (internal > 0) simInternal.add(key, -internal);
+            if (taken > internal) usedItems.add(key, taken - internal);
+            remaining -= taken / unit;
+            if (remaining == 0) break;
+        }
+        return (requested / primaryUnit - remaining) * primaryUnit;
     }
 
     /** Lazily snapshot the live network inventory (reset every execute()). */
@@ -1855,6 +1815,14 @@ public class CraftingVM {
         }
         subtractStockFromNetwork(scaled);
         applyBundleDirect(scaled);
+        for (Map.Entry<ReplacementDemand, Long> leaf : scaled.replacementLeaves.entrySet()) {
+            hasReplacementDemand = true;
+            long required = toLongSafe(t.multiply(BigInteger.valueOf(leaf.getValue())), "replacement-leaf");
+            long shortfall = required - consumeReplacement(leaf.getKey(), required, false);
+            if (shortfall > 0) {
+                missingItems.add(leaf.getKey().key, shortfall);
+            }
+        }
         // (v1.10.x DURABILITY) Finite-use (durability) tool demand: `amount` units are
         // consumed per firing and one full unit survives `uses` firings, so a batch of
         // `t` firings needs amount × ceil(t/uses) tools — NOT amount × t (consumed) and
@@ -2037,6 +2005,18 @@ public class CraftingVM {
                     }
                 }
                 if (p != null) { result = true; break; } // a previously-missing key now has a pattern → stale
+            }
+        }
+        if (!result && patternResolver != null) {
+            for (ReplacementDemand slot : b0.replacementLeaves.keySet()) {
+                for (GenericStack candidate : wrapPossible(slot.input)) {
+                    if (candidate != null && !candidate.what().equals(outputKey)
+                            && patternResolver.apply(candidate.what()) != null) {
+                        result = true;
+                        break;
+                    }
+                }
+                if (result) break;
             }
         }
         staleMemo.put(key, new Object[]{b0, result});
@@ -2311,11 +2291,11 @@ public class CraftingVM {
         //   1) same outputKey + rootCraftTimes + pattern version (cache key);
         //   2) the bundle DAG is still cached and content-identical to the resolver
         //      (deep identity walk — catches player pattern swaps/modifications);
-        //   3) every key in the cached plan's usedItems is a PURE LEAF (no pattern →
-        //      the slow path's stock-aware sub-craft cannot change craft counts with
-        //      stock, so the cached counts stay valid);
-        //   4) the leaf stock guard: each used leaf still has >= needed stock NOW
-        //      (fall back to slow path when stock drained → it re-derives missing).
+        //   3) for craftable inputs whose counts depend on network stock,
+        //      reuse requires either a sufficient returned output or an unchanged
+        //      snapshot of the input candidates of a replacement plan,
+        //   4) the network can still supply every reserved quantity,
+        //      including any material required to start a recycling loop.
         long pv = PatternCompiler.patternVersion();
         if (pv != this.lastPatternVersion) return null;
         if (requestBytecode.getCodeLength() == 0) return null;
@@ -2348,10 +2328,17 @@ public class CraftingVM {
                 if (avail >= needed) return null; // stock now covers it -> slow path re-derives
             }
         }
-        // (v1.15.x PERF2) SELF-EMIT verdict is precomputed at store time: any used
-        // key that is craftable but NOT fully self-produced makes the memoized counts
-        // stock-sensitive → the fast path can never serve it (slow path re-derives).
-        if (!fastPlanSelfEmitOk) return null;
+        // A stock-sensitive plan can only be reused if the candidate stock
+        // used to choose its recipes is known and has not changed.
+        if (!fastPlanSelfEmitOk) {
+            if (replacementStockKeys == null) return null;
+            for (int i = 0; i < replacementStockKeys.length; i++) {
+                AEKey key = replacementStockKeys[i];
+                long now = stockReader != null ? stockReader.apply(key)
+                        : simExtract(simulation, key, Long.MAX_VALUE, Actionable.SIMULATE);
+                if (now != replacementStockAmounts[i]) return null;
+            }
+        }
         // 2) deep identity walk of the cached DAG — redundant once validated per
         //    pattern version (every pattern mutation bumps the version via
         //    bumpPatternVersion(), which also invalidates bundleCache + the memoized
@@ -2439,7 +2426,12 @@ public class CraftingVM {
      * stock) before serving, so a stale missing can never be served.
      */
     private void storeFastPlanCache(ICraftingPlan plan) {
-        if (plan == null) return;
+        // An alternative added to storage can satisfy a missing dependency without
+        // changing the amount of the missing primary (or any of its raw ingredients).
+        if (plan == null || (hasReplacementDemand && !plan.missingItems().isEmpty())) {
+            this.fastPlanKey = null;
+            return;
+        }
         this.fastPlanKey = this.outputKey;
         this.fastPlanRootCraftTimes = this.rootCraftTimes;
         this.fastPlanBytes = plan.bytes();
@@ -2479,10 +2471,8 @@ public class CraftingVM {
         this.fastPlanPatterns = new java.util.TreeMap<>(
             (a, b) -> a == b ? 0 : Integer.compare(System.identityHashCode(a), System.identityHashCode(b)));
         this.fastPlanPatterns.putAll(plan.patternTimes());
-        // (v1.15.x PERF2) SELF-EMIT verdict: any used key that is craftable but NOT
-        // fully self-produced (selfProduced < used) makes the memoized craft counts
-        // stock-sensitive → the fast path must never serve it. Precompute so the warm
-        // guard is a single boolean, not a per-key resolver walk.
+        // Craftable keys that are not fully self-produced depend on network
+        // stock. Replacement plans can reuse a bounded snapshot of that stock.
         this.fastPlanSelfEmitOk = true;
         for (com.ae2vm.shim.util.Object2LongMap.Entry<com.ae2vm.shim.api.stacks.AEKey> u : this.fastPlanUsed) {
             AEKey uk = u.getKey();
@@ -2492,6 +2482,7 @@ public class CraftingVM {
                 break;
             }
         }
+        rememberReplacementStock(!fastPlanSelfEmitOk && hasReplacementDemand);
         // (v1.15.x PERF2) Raw parallel arrays of the used items — iterator-free O(1)
         // stock guard on the warm path.
         java.util.ArrayList<AEKey> ks = new java.util.ArrayList<>();
@@ -2517,6 +2508,38 @@ public class CraftingVM {
             !this.fastPlanMissing.isEmpty(), false,
             toMixedList(this.fastPlanUsed), toMixedList(this.fastPlanEmitted),
             toMixedList(this.fastPlanMissing), new HashMap<>(this.fastPlanPatterns));
+    }
+
+    // Mixed exact / flexible orders can reserve a craftable ingredient. Reuse
+    // those plans only while the stock of every input candidate is identical.
+    // Reuse the snapshot already taken by reserveIntermediate. Never rescan ME.
+    private void rememberReplacementStock(boolean needed) {
+        replacementStockKeys = null;
+        replacementStockAmounts = null;
+        if (!needed || realStockCache == null || !fastPlanMissing.isEmpty()) return;
+        java.util.Set<AEKey> keys = new java.util.HashSet<>();
+        for (IPatternDetails pattern : fastPlanPatterns.keySet()) {
+            IPatternDetails.IInput[] inputs = pattern.getInputs();
+            if (inputs == null) return;
+            for (IPatternDetails.IInput input : inputs) {
+                if (input == null) continue;
+                GenericStack[] choices = wrapPossible(input);
+                if (choices == null || choices.length == 0) return;
+                for (GenericStack choice : choices) {
+                    if (choice != null && choice.what() != null) keys.add(choice.what());
+                }
+            }
+        }
+        for (com.ae2vm.shim.util.Object2LongMap.Entry<com.ae2vm.shim.api.stacks.AEKey> entry : fastPlanUsed) {
+            if (realStockCache.get(entry.getKey()) < entry.getLongValue()) return;
+            keys.add(entry.getKey());
+        }
+        if (keys.isEmpty()) return;
+        AEKey[] saved = keys.toArray(new AEKey[0]);
+        long[] amounts = new long[saved.length];
+        for (int i = 0; i < saved.length; i++) amounts[i] = realStockCache.get(saved[i]);
+        replacementStockAmounts = amounts;
+        replacementStockKeys = saved;
     }
 
     /**
@@ -2596,6 +2619,8 @@ public class CraftingVM {
         this.ecoExternalItems = new KeyCounter();
         this.emittedItems = new KeyCounter();
         this.simInternal = new KeyCounter();
+        this.currentReplacementSlot = null;
+        this.hasReplacementDemand = false;
         this.catalystSeedItems = new KeyCounter();
         this.durabilityItems = new HashMap<>();
         this.patternTimes = new HashMap<>();
@@ -2707,8 +2732,15 @@ public class CraftingVM {
                  break; }
                 case 6: { // EXTRACT_INGREDIENT
                     int idx = readShort(); AEKey key = constantPool[idx]; long needed = popL();
-                    if (needed <= 0) { pushL(0); break; }
+                    if (needed <= 0) { extractIsClaim = false; pushL(0); break; }
                     simAddStackBytes(simulation, key, 1, needed); nodeCount++;
+                    if (extractIsClaim && capturingBundle()) {
+                        // A captured dependency is replayed during aggregation. An unrecorded
+                        // extraction here could not be restored when this bundle is rolled back.
+                        extractIsClaim = false;
+                        pushL(0);
+                        break;
+                    }
                     long got = simExtract(simulation, key, needed, Actionable.MODULATE);
                     if (got > 0) {
                         long internal = simInternal.get(key);
@@ -2727,7 +2759,10 @@ public class CraftingVM {
                     // under a different NBT than the pattern's encoded input).
                     if (got < needed && PatternCompiler.isProcessingInput(key)) {
                         long remaining = needed - got;
-                        for (AEKey variant : fuzzyFamilyOf(key)) {
+                        for (IAEStack stackVariant : simulation.findFuzzyTemplates(key.toStack(1))) {
+                            if (!(stackVariant instanceof IAEItemStack)) continue;
+                            AEKey variant = com.ae2vm.shim.api.stacks.AEItemKey.wrap((IAEItemStack) stackVariant);
+                            if (variant == null) continue;
                             if (variant.equals(key)) continue;
                             long vgot = simExtract(simulation, variant, remaining, Actionable.MODULATE);
                             if (vgot <= 0) continue;
@@ -2873,16 +2908,21 @@ public class CraftingVM {
                             // of the direct sub-call needs — only this portion may be satisfied
                             // by substitute-variant stock in the stock-aware aggregation. Exact
                             // slots can only use their primary key (see CallFrame.fuzzySubCalls).
-                            if (f.fuzzySubCalls != null && !f.fuzzySubCalls.isEmpty()) {
-                                for (java.util.Map.Entry<com.ae2vm.shim.api.stacks.AEKey, java.lang.Long> sc : f.fuzzySubCalls.entrySet()) {
-                                    AEKey sk = sc.getKey();
+                            if (!f.fuzzySubCalls.isEmpty()) {
+                                delta.fuzzyItemNeeds = new java.util.LinkedHashMap<>();
+                                for (Map.Entry<ReplacementDemand, Long> sc : f.fuzzySubCalls.entrySet()) {
+                                    ReplacementDemand sk = sc.getKey();
                                     long sreq = sc.getValue();
-                                    if (cyclicCraftKeys.contains(sk)) continue;
+                                    if (cyclicCraftKeys.contains(sk.key)) {
+                                        f.replacementLeaves.merge(sk, sreq, Long::sum);
+                                        continue;
+                                    }
                                     if (sreq > 0) {
                                         delta.fuzzyItemNeeds.merge(sk, BigInteger.valueOf(sreq), BigInteger::add);
                                     }
                                 }
                             }
+                            if (!f.replacementLeaves.isEmpty()) delta.replacementLeaves = f.replacementLeaves;
                             Bundle[] bundles = bundleCache.computeIfAbsent(f.resolvingKey, k -> new Bundle[MAX_BUNDLE_BITS]);
                             bundles[0] = delta;
                             // (v1.12.x GTL PATTERN-IDENTITY) Stamp the pattern this bundle was
@@ -2926,6 +2966,8 @@ public class CraftingVM {
                  break; }
                 case 16: { // CALL_BY_KEY with JIT for cts>1
                     int kidx = readShort(); AEKey tk = constantPool[kidx]; long req = popL();
+                    IPatternDetails.IInput replacementSlot = currentReplacementSlot;
+                    currentReplacementSlot = null;
                     if (req <= 0) break;
                     if (tk == null) { // corrupt/edge-case constant-pool entry — cannot craft
                         // LOG disabled: AE2VMAddon.LOGGER.warn("[AE2-VM] CALL_BY_KEY with null constant entry (kidx={})", kidx);
@@ -2934,40 +2976,33 @@ public class CraftingVM {
                     // (v1.10.x video fix) Consume the slot-fuzzy marker emitted by FUZZY_SLOT.
                     // A replacement-enabled slot may be satisfied by substitute variants; an
                     // EXACT slot (single possible input) can only use its primary key.
-                    boolean slotFuzzy = currentSlotFuzzy;
-                    currentSlotFuzzy = false;
+                    boolean slotFuzzy = replacementSlot != null;
                     // TEMP DIAG removed (v1.9.1): was logging every call to find the
                     // leaf-drop branch. No longer needed.
                     // AE2VMAddon.LOGGER.info("[AE2-VM DIAG] CALL {} req={} depth={} rkContains={}", tk, req,
                     //     callStack.size(), resolvingKeys.contains(tk));
                     IPatternDetails sub = patternResolver.apply(tk);
-                    if (sub == null) {
-                        AEKey ck = tk.dropSecondary();
-                        if (!ck.equals(tk)) sub = patternResolver.apply(ck);
-                    }
-                    // (v1.11.x) CRAFTABLE FUZZY-FAMILY SUBSTITUTE — long, complex,
-                    // multi-replacement chains ("长复杂多合成替换链"): if the exact /
-                    // dropSecondary key has NO pattern but a SIBLING variant of the same
-                    // item (registered fuzzy group / processing-recipe NBT family) IS
-                    // craftable, craft that member to satisfy this slot. Without this the
-                    // variant is treated as an un-craftable leaf and reported missing even
-                    // though a pattern exists (the "有样板却提示缺少" false-missing: the
-                    // parent demands X[B], only X[A] — same base, different variant — has a
-                    // pattern, and the demand is silently dropped to missing). The demand is
-                    // REMAPPED to the crafted member (sub-call, bundle, aggregation all name
-                    // it); the parent's EXTRACT fuzzy-substitution chain consumes the crafted
-                    // output. No-op when no family member is craftable (falls through to the
-                    // normal missing check below).
-                    if (sub == null) {
-                        for (AEKey member : fuzzyFamilyOf(tk)) {
-                            if (member.equals(tk)) continue;
-                            IPatternDetails msub = patternResolver.apply(member);
-                            if (msub != null) {
-                                sub = msub;
-                                tk = member; // the craft is for the member, not the demanded key
+                    if (sub == null && replacementSlot != null) {
+                        GenericStack[] candidates = wrapPossible(replacementSlot);
+                        long primaryUnit = candidates[0].amount();
+                        for (GenericStack candidate : candidates) {
+                            if (candidate == null || candidate.what() == null || candidate.what().equals(tk)
+                                    || candidate.amount() != primaryUnit) continue;
+                            IPatternDetails alternate = patternResolver.apply(candidate.what());
+                            if (alternate != null && replacementSlot.isValid(candidate.what().toStack(candidate.amount()), null)) {
+                                sub = alternate;
+                                tk = candidate.what();
                                 break;
                             }
                         }
+                    }
+                    if (sub == null && replacementSlot != null && capturingBundle()) {
+                        callStack.peek().replacementLeaves.merge(new ReplacementDemand(tk, replacementSlot),
+                                req, Long::sum);
+                        // Replay the full slot demand against real stock during aggregation.
+                        stack[sp - 1] = BigInteger.ZERO;
+                        extractIsClaim = false;
+                        break;
                     }
                     if (sub == null) {
                         // (v1.11.x DIAG) Track when patterns aren't found
@@ -3180,10 +3215,14 @@ public class CraftingVM {
                     // (v1.10.x video fix) Also record when the sub-call comes from a
                     // replacement-enabled (fuzzy) slot: only that portion of the child's
                     // demand may be satisfied by substitute stock at the aggregation.
-                    if (slotFuzzy && !callStack.isEmpty()) {
-                        callStack.peek().recordFuzzySubCall(tk, req);
+                    if (replacementSlot != null && capturing) {
+                        callStack.peek().recordFuzzySubCall(new ReplacementDemand(tk, replacementSlot), req);
+                        // The dependency already represents every unit this slot needs.
+                        // Capturing individual extracts here would pin a stocked variant
+                        // to the bundle and could claim it again when the bundle is replayed.
+                        stack[sp - 1] = BigInteger.ZERO;
                     }
-                    
+
                     Bundle[] bundles = bundleCache.computeIfAbsent(tk, k -> new Bundle[MAX_BUNDLE_BITS]);
                     
                     if (capturing) {
@@ -3370,7 +3409,7 @@ public class CraftingVM {
                         .withBundle(tk, snap, req));
                     loadBytecode(sbc); pushL(1);
                  break; }
-                case 20: currentSlotFuzzy = true; break; // FUZZY_SLOT (0x14) — next CALL_BY_KEY is a replacement-enabled slot
+                case 20: currentReplacementSlot = patternPool[0].getInputs()[readShort()]; break; // FUZZY_SLOT
                 case 17: { int idx=readShort(); long amt=popL(); // INSERT_OUTPUT
                     // (v1.14.x JIT-GRAPH, ported from VM-GTL) cycleCut: this frame's
                     // output is available from real stock, so its INSERT_OUTPUT must NOT
@@ -3669,10 +3708,13 @@ public class CraftingVM {
         // CRITICAL: a complete plan (no missing items) must be simulation=false, otherwise
         // AE2's submitJob() rejects it (INCOMPLETE_PLAN) and the craft never starts.
         // Only plans that are missing ingredients are simulation=true (preview-only).
-        boolean simulation = !missingItems.isEmpty();
+        // Legacy counters retain zeroes after rollback. Check the materialized
+        // list so an unused recipe with a missing raw input cannot block the job.
+        MixedStackList missing = toMixedList(missingItems);
+        boolean simulation = !missing.isEmpty();
         // v9 (1.17.1): CraftingPlan ctor 收 IAEStack + MixedStackList（转换见 helper）
         return new CraftingPlan(((com.ae2vm.shim.api.stacks.AEItemKey) outputKey).toStack(deliver), bytes, simulation, false,
-            toMixedList(usedItems), toMixedList(emittedItems), toMixedList(missingItems), new HashMap<>(patternTimes));
+            toMixedList(usedItems), toMixedList(emittedItems), missing, new HashMap<>(patternTimes));
     }
     
     public BigInteger getBatchRemainder() { return batchRemainder; }
