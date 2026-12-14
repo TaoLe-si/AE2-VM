@@ -119,6 +119,13 @@ public final class FakeBenchGrid implements IGrid {
      */
     public static IMEMonitor<IAEItemStack> benchMonitor(Map<AEKey, Long> stock) {
         InvocationHandler h = (proxy, m, args) -> {
+            if ("extractItems".equals(m.getName()) && args[0] instanceof IAEItemStack input) {
+                AEKey key = appeng.api.stacks.AEItemKey.wrap(input);
+                long available = stock.getOrDefault(key, 0L);
+                long taken = Math.min(input.getStackSize(), available);
+                if (args[1] == appeng.api.config.Actionable.MODULATE) stock.put(key, available - taken);
+                return taken == 0 ? null : key.toStack(taken);
+            }
             if ("getStorageList".equals(m.getName())) {
                 var snap = TestAeStacks.channel().createList();
                 for (Map.Entry<AEKey, Long> e : stock.entrySet()) {

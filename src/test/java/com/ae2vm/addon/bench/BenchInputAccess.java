@@ -43,9 +43,14 @@ public interface BenchInputAccess extends IPatternDetails.IInput {
         return out;
     }
 
-    /** v9 surface: bench keys never reach isValid on the AE2 runtime path. */
+    /** Check this slot’s own alternatives, as both planner and CPU do for v9. */
     @Override
     default boolean isValid(IAEStack input, Level level) {
+        if (!(input instanceof IAEItemStack item)) return false;
+        AEKey acceptedKey = AEItemKey.wrap(item);
+        for (var candidate : benchPossibleInputs()) {
+            if (candidate != null && candidate.what().equals(acceptedKey)) return true;
+        }
         return false;
     }
 
